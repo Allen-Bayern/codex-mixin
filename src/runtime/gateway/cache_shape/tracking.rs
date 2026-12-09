@@ -249,7 +249,6 @@ pub(crate) fn record_provider_prefix(
             reused_turns: 0,
             total_turns: shape.turns.len(),
             usage: tracker.usage(),
-            accept_reported_cost: false,
             started_at: Instant::now(),
         });
     };
@@ -328,7 +327,6 @@ pub(crate) fn record_provider_prefix(
         reused_turns: report.reused_turns,
         total_turns: report.total_turns,
         usage: tracker.usage(),
-        accept_reported_cost: false,
         started_at: Instant::now(),
     })
 }
@@ -359,7 +357,6 @@ pub(crate) struct PrefixObservation {
     pub(super) reused_turns: usize,
     pub(super) total_turns: usize,
     pub(super) usage: Arc<TokenUsageAggregator>,
-    pub(crate) accept_reported_cost: bool,
     pub(super) started_at: Instant,
 }
 
@@ -568,13 +565,6 @@ impl UpstreamCacheObserver {
             }
             if let Some(usage) = path.get("usage") {
                 self.usage.absorb(usage);
-                if self.observation.accept_reported_cost
-                    && let Some(cost) = usage.get("mixin_pi_cost_usd").and_then(Value::as_f64)
-                    && cost.is_finite()
-                    && cost >= 0.0
-                {
-                    self.usage.reported_cost_usd = Some(cost);
-                }
                 if let Some(reasoning) = ["output_tokens_details", "completion_tokens_details"]
                     .into_iter()
                     .find_map(|details| {
@@ -795,6 +785,97 @@ pub(crate) fn contains_output_delta(value: &Value) -> bool {
         })
 }
 
+struct ObservationNeedles {
+    usage: memchr::memmem::Finder<'static>,
+    error: memchr::memmem::Finder<'static>,
+    failed: memchr::memmem::Finder<'static>,
+    finish_reason: memchr::memmem::Finder<'static>,
+    finish_reason_camel: memchr::memmem::Finder<'static>,
+    message_stop: memchr::memmem::Finder<'static>,
+    response_completed: memchr::memmem::Finder<'static>,
+    response_incomplete: memchr::memmem::Finder<'static>,
+    reasoning: memchr::memmem::Finder<'static>,
+    thinking: memchr::memmem::Finder<'static>,
+    thought: memchr::memmem::Finder<'static>,
+    model: memchr::memmem::Finder<'static>,
+}
+
+fn observation_needles() -> &'static ObservationNeedles {
+    static NEEDLES: std::sync::OnceLock<ObservationNeedles> = std::sync::OnceLock::new();
+    NEEDLES.get_or_init(|| ObservationNeedles {
+        usage: memchr::memmem::Finder::new(b"usage"),
+        error: memchr::memmem::Finder::new(b"error"),
+        failed: memchr::memmem::Finder::new(b"failed"),
+        finish_reason: memchr::memmem::Finder::new(b"finish_reason"),
+        finish_reason_camel: memchr::memmem::Finder::new(b"finishReason"),
+        message_stop: memchr::memmem::Finder::new(b"message_stop"),
+        response_completed: memchr::memmem::Finder::new(b"response.completed"),
+        response_incomplete: memchr::memmem::Finder::new(b"response.incomplete"),
+        reasoning: memchr::memmem::Finder::new(b"reasoning"),
+        thinking: memchr::memmem::Finder::new(b"thinking"),
+        thought: memchr::memmem::Finder::new(b"thought"),
+        model: memchr::memmem::Finder::new(b"model"),
+    })
+}
+
+/// Returns true if any occurrence of `finder` in `data` is NOT a JSON property
+/// whose immediate value is `null` (e.g. skips `"usage":null` and
+/// `"finish_reason":null` on every chat delta chunk).
+fn has_non_null_field(
+    data: &[u8],
+    finder: &memchr::memmem::Finder<'static>,
+    needle_len: usize,
+) -> bool {
+    let mut offset = 0;
+    while offset < data.len() {
+        let Some(pos) = finder.find(&data[offset..]) else {
+            return false;
+        };
+        let after = offset + pos + needle_len;
+        if data.get(after) != Some(&b'"') {
+            return true;
+        }
+        let mut cursor = after + 1;
+        while data.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        if data.get(cursor) != Some(&b':') {
+            return true;
+        }
+        cursor += 1;
+        while data.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        if !data[cursor..].starts_with(b"null") {
+            return true;
+        }
+        offset = cursor + 4;
+    }
+    false
+}
+
+fn event_needs_observation(data: &[u8], need_first_token: bool, need_model: bool) -> bool {
+    if need_first_token {
+        return true;
+    }
+    let needles = observation_needles();
+    if has_non_null_field(data, &needles.usage, 5)
+        || has_non_null_field(data, &needles.finish_reason, 13)
+        || has_non_null_field(data, &needles.finish_reason_camel, 12)
+        || needles.error.find(data).is_some()
+        || needles.failed.find(data).is_some()
+        || needles.message_stop.find(data).is_some()
+        || needles.response_completed.find(data).is_some()
+        || needles.response_incomplete.find(data).is_some()
+        || needles.reasoning.find(data).is_some()
+        || needles.thinking.find(data).is_some()
+        || needles.thought.find(data).is_some()
+    {
+        return true;
+    }
+    need_model && needles.model.find(data).is_some()
+}
+
 /// Passes an upstream SSE byte stream through untouched while collecting the
 /// prompt cache counters, then reports them against the recorded prefix. Reading
 /// the counters here keeps the downstream event mappers unaware of diagnostics
@@ -827,6 +908,13 @@ where
                 for event in decoder.push(bytes) {
                     if event.data == "[DONE]" {
                         report.terminal = true;
+                        continue;
+                    }
+                    if !event_needs_observation(
+                        event.data.as_bytes(),
+                        report.first_token_at.is_none(),
+                        report.returned_model.is_none(),
+                    ) {
                         continue;
                     }
                     let Ok(data) = serde_json::from_str::<Value>(&event.data) else {

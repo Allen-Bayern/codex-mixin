@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 mod common;
+use common::Gateway;
 
 const MODEL: &str = "gemini-3.8-flash-high";
 static GATEWAY_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -131,15 +132,7 @@ fn path_with(bin: &Path) -> std::ffi::OsString {
         .expect("compose PATH")
 }
 
-struct Gateway(tokio::process::Child);
-
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        let _ = self.0.start_kill();
-    }
-}
-
-async fn start_gateway(root: &Path, bin: &Path, capture: &Path) -> std::net::SocketAddr {
+async fn start_gateway(root: &Path, bin: &Path, capture: &Path) -> (Gateway, std::net::SocketAddr) {
     start_gateway_with_env(root, bin, capture, &[]).await
 }
 
@@ -148,7 +141,7 @@ async fn start_gateway_with_env(
     bin: &Path,
     capture: &Path,
     environment: &[(&str, &str)],
-) -> std::net::SocketAddr {
+) -> (Gateway, std::net::SocketAddr) {
     let _startup = GATEWAY_START.lock().await;
     let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port())
         .parse()
@@ -164,14 +157,13 @@ async fn start_gateway_with_env(
     for (name, value) in environment {
         command.env(name, value);
     }
-    let _gateway = Gateway(command.spawn().expect("spawn the gateway"));
+    let gateway = Gateway(command.spawn().expect("spawn the gateway"));
     let deadline = Instant::now() + Duration::from_secs(15);
     while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
         assert!(Instant::now() < deadline, "the gateway never listened");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    std::mem::forget(_gateway);
-    address
+    (gateway, address)
 }
 
 async fn get_json(suffix: &str, address: std::net::SocketAddr) -> serde_json::Value {
@@ -332,7 +324,7 @@ async fn agy_resume_trajectory_carries_packaged_prompt() {
     let capture = root.path().join("capture");
     std::fs::create_dir_all(&capture).expect("create the capture directory");
     write_config(root.path());
-    let address = start_gateway(root.path(), &bin, &capture).await;
+    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
     let response = reqwest::Client::new()
         .post(format!("http://{address}/v1/responses"))
         .header("thread-id", "agy-resume-thread")
@@ -406,7 +398,7 @@ async fn agy_cache_warmup_replays_and_records_its_turn() {
             max_duration_seconds: 180,
         }),
     );
-    let address = start_gateway(root.path(), &bin, &capture).await;
+    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://{address}/v1/responses"))
@@ -480,7 +472,7 @@ async fn agy_cache_warmup_stays_off_after_a_failed_real_turn() {
     );
     std::fs::remove_file(root.path().join("oauth/agy.json"))
         .expect("remove the fixture credential");
-    let address = start_gateway(root.path(), &bin, &capture).await;
+    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://{address}/v1/responses"))
@@ -542,7 +534,7 @@ async fn agy_cache_warmup_stays_off_after_a_cancelled_real_stream() {
             max_duration_seconds: 180,
         }),
     );
-    let address = start_gateway_with_env(
+    let (_gateway, address) = start_gateway_with_env(
         root.path(),
         &bin,
         &capture,
@@ -620,7 +612,7 @@ async fn agy_oversized_warmup_request_keeps_the_valid_session_slot() {
             max_duration_seconds: 180,
         }),
     );
-    let address = start_gateway(root.path(), &bin, &capture).await;
+    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
     let client = reqwest::Client::new();
 
     for (thread, input) in [
@@ -686,7 +678,7 @@ async fn agy_http_fallback_replays_the_warmup_payload() {
             max_duration_seconds: 180,
         },
     );
-    let address = start_gateway(root.path(), &bin, &capture).await;
+    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://{address}/v1/responses"))
@@ -766,7 +758,7 @@ async fn agy_cache_warmup_yields_a_worker_to_real_requests() {
             max_duration_seconds: 180,
         }),
     );
-    let address = start_gateway_with_env(
+    let (_gateway, address) = start_gateway_with_env(
         root.path(),
         &bin,
         &capture,

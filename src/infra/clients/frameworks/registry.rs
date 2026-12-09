@@ -33,6 +33,7 @@ pub struct FrameworkSpec {
     pub name: &'static str,
     pub kind: FrameworkKind,
     pub free_fields: &'static [&'static [&'static str]],
+    pub(super) managed_model_settings: Option<&'static str>,
     pub launch_required: bool,
     pub client_auth_launch_required: bool,
     pub revoke_key_before_remove: bool,
@@ -45,6 +46,7 @@ impl FrameworkSpec {
             name,
             kind: FrameworkKind::Schema,
             free_fields: &[],
+            managed_model_settings: None,
             launch_required: false,
             client_auth_launch_required: false,
             revoke_key_before_remove: false,
@@ -149,8 +151,13 @@ const HANAKO_DRIVER: NativeAppDriver = NativeAppDriver {
 pub const FRAMEWORKS: &[FrameworkSpec] = &[
     FrameworkSpec::schema("gemini", "Gemini CLI"),
     FrameworkSpec {
-        // agy rewrites `model` on `/model`; launches pass the model from the launch journal.
-        free_fields: &[&["model"]],
+        // AGY writes the current model in normal use. Reasoning effort belongs
+        // to that alias and can change without replacing the managed gateway.
+        free_fields: &[
+            &["model"],
+            &["customModelsConfig", "customModels", "*", "thinkingLevel"],
+        ],
+        managed_model_settings: Some(".gemini/antigravity-cli/settings.json"),
         ..FrameworkSpec::schema_launch("agy", "agy")
     },
     FrameworkSpec {
@@ -185,6 +192,11 @@ pub const FRAMEWORKS: &[FrameworkSpec] = &[
     FrameworkSpec::schema_client_auth_launch("empryo", "Empryo"),
     FrameworkSpec::schema_client_auth_launch("ante", "Ante"),
     FrameworkSpec::schema("minimax-code", "MiniMax Code"),
+    FrameworkSpec {
+        // FreeHand snapshots the active connection during normal settings saves.
+        free_fields: &[&["connections", super::PROVIDER]],
+        ..FrameworkSpec::schema("freehand", "FreeHand")
+    },
     FrameworkSpec::schema("droid", "Droid"),
     FrameworkSpec::schema("cline", "Cline"),
     FrameworkSpec::schema("qoder", "Qoder"),

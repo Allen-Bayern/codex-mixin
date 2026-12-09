@@ -40,7 +40,7 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
-    /// Manage packages and providers in the isolated Pi runtime.
+    /// Manage Mixin plugins: the official market, settings, health, and probes.
     Plugin {
         #[command(subcommand)]
         command: PluginCommand,
@@ -1148,37 +1148,37 @@ pub(super) enum AgentCommand {
     },
     /// Connect an agent without stopping the shared gateway.
     Connect {
-        #[arg(value_parser = agent_id)]
+        #[arg(value_parser = connectable_agent_id)]
         id: String,
         #[arg(long, value_enum)]
         mode: Option<AgentConnectMode>,
     },
     /// Restore or remove only this agent's managed configuration.
     Disconnect {
-        #[arg(value_parser = agent_id)]
+        #[arg(value_parser = connectable_agent_id)]
         id: String,
     },
-    /// Read or select a vendor-native model for Cursor CLI, Copilot CLI or Devin.
+    /// Read or select a vendor-native model for AGY CLI, Cursor CLI, Copilot CLI or Devin.
     Model {
-        #[arg(value_parser = ["cursor", "copilot", "devin"])]
+        #[arg(value_parser = agent_id)]
         id: String,
         #[arg(long)]
         model: Option<String>,
-        #[arg(long, requires = "model")]
+        #[arg(long)]
         effort: Option<String>,
         #[arg(long)]
         json: bool,
     },
     /// Run an integrated agent with its private process environment.
     Run {
-        #[arg(value_parser = agent_id)]
+        #[arg(value_parser = connectable_agent_id)]
         id: String,
         #[arg(last = true, allow_hyphen_values = true)]
         arguments: Vec<String>,
     },
     /// Open a managed agent session in a visible native terminal.
     Launch {
-        #[arg(value_parser = agent_id)]
+        #[arg(value_parser = connectable_agent_id)]
         id: String,
     },
 }
@@ -1298,6 +1298,15 @@ pub(super) enum AgentConnectMode {
 
 fn agent_id(value: &str) -> Result<String, String> {
     if codex_mixin::application::agent_versions::AGENT_VERSION_IDS.contains(&value) {
+        return Ok(value.to_owned());
+    }
+    Err(format!("unsupported agent: {value}"))
+}
+
+fn connectable_agent_id(value: &str) -> Result<String, String> {
+    if codex_mixin::application::agent_versions::AGENT_VERSION_IDS.contains(&value)
+        || codex_mixin::plugin::validate_plugin_id(value).is_ok()
+    {
         return Ok(value.to_owned());
     }
     Err(format!("unsupported agent: {value}"))

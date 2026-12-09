@@ -192,7 +192,7 @@ jobs:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: "13.1"
           CODEX_MIXIN_REQUIRE_ADAPTIVE_ICON: "1"
-          CODEX_MIXIN_SKIP_CLI_BUILD: "1"
+          CODEX_MIXIN_PREBUILT_CLI: target/${{ matrix.target }}/release/codex-mixin
           # Ad-hoc signing unless a Developer ID certificate is configured.
           CODE_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || '-' }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
@@ -340,6 +340,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/$env:TARGET/release/codex-mixin.exe" $stage
           Copy-Item README.md, LICENSE, NOTICE $stage
+          Copy-Item -LiteralPath skills -Destination $stage -Recurse
           tar -czf "dist/release/$name.tar.gz" -C $env:RUNNER_TEMP $name
           if ($LASTEXITCODE -ne 0) { throw 'Windows CLI packaging failed' }
       - name: Verify release artifacts

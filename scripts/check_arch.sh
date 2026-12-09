@@ -41,7 +41,7 @@ check_no_match() {
 CORE_LAYER=(
     src/core src/infra src/app crates/platform/src
     src/runtime/benchmark src/runtime/catalog src/runtime/context
-    src/runtime/fusion src/runtime/gateway src/runtime/upstream
+    src/runtime/fusion src/runtime/gateway src/runtime/plugin_pipeline src/runtime/upstream
 )
 PROTO_CONVERT=(
     src/core/protocol/convert src/core/protocol/sse.rs src/core/protocol/openai_chat
@@ -82,13 +82,13 @@ check_no_match "provider must not reference clients" 'crate::(infra::)?clients\b
 check_no_match "server must not reference crate::cli" 'crate::cli\b' src/runtime/server
 check_no_match "core must not reference concrete shells" 'crate::(tui|panel)\b|path\s*=\s*"\.\./(tui|panel)/' \
     src/lib.rs src/core src/infra src/runtime src/app src/cli
-check_no_match "panel shell must not reach CLI internals" 'crate::cli\b|super::super::cli' panel
+check_no_match "panel shell must not reach CLI internals" 'crate::cli\b|super::super::cli' panel shared
 
 # Every OS difference lives behind crates/platform; the rest of the code only
 # expresses intent through the platform API.
 check_no_match "platform-specific code must live in crates/platform" \
     '^\s*[^/\s].*(cfg!?\((not\()?(unix|windows)|any\((unix|windows)|target_os|target_family|std::os::(unix|windows)|consts::(OS|EXE_SUFFIX)|\.exe"|USERPROFILE|LOCALAPPDATA|"APPDATA|var(_os)?\("HOME"\)|env\("HOME"|launchctl|osascript|codesign|plutil|/Applications/|Library/|systemctl|schtasks|taskkill|tasklist|powershell|cmd\.exe|icacls|"/usr/|"/bin/|process_group\(0|kill_process_group|PermissionsExt|from_mode\()' \
-    --glob '*.rs' src panel
+    --glob '*.rs' src panel shared
 
 # Tests that run the real binary must use the hermetic launcher; a bare
 # spawn would stop the developer's real gateway through the shared service.
@@ -110,11 +110,20 @@ root = sys.argv[1]
 src = os.path.join(root, "src")
 
 LAYERS = [
-    ("core", ["access", "error", "images", "protocol", "provider", "usage"]),
-    ("infra", ["clients", "config", "ech", "pi_plugins", "web_search"]),
+    ("core", ["access", "error", "images", "plugin", "protocol", "provider", "usage"]),
+    ("infra", ["clients", "config", "ech", "plugin_host", "web_search"]),
     (
         "runtime",
-        ["benchmark", "catalog", "context", "fusion", "gateway", "server", "upstream"],
+        [
+            "benchmark",
+            "catalog",
+            "context",
+            "fusion",
+            "gateway",
+            "plugin_pipeline",
+            "server",
+            "upstream",
+        ],
     ),
     ("app", ["application"]),
 ]
@@ -126,18 +135,20 @@ LEAF_OF_PREFIX = {
     "core/error.rs": "error",
     "core/usage.rs": "usage",
     "core/images": "images",
+    "core/plugin": "plugin",
     "core/protocol": "protocol",
     "core/provider": "provider",
     "infra/clients": "clients",
     "infra/config": "config",
     "infra/ech": "ech",
-    "infra/pi_plugins": "pi_plugins",
+    "infra/plugin_host": "plugin_host",
     "infra/web_search": "web_search",
     "runtime/benchmark": "benchmark",
     "runtime/catalog": "catalog",
     "runtime/context": "context",
     "runtime/fusion": "fusion",
     "runtime/gateway": "gateway",
+    "runtime/plugin_pipeline": "plugin_pipeline",
     "runtime/server": "server",
     "runtime/upstream": "upstream",
     "app": "application",
@@ -163,7 +174,9 @@ ROOT_ALIAS = {
     "images": "images",
     "usage": "usage",
     "ech": "ech",
-    "pi_plugins": "pi_plugins",
+    "plugin": "plugin",
+    "plugin_host": "plugin_host",
+    "plugin_pipeline": "plugin_pipeline",
     "benchmark": "benchmark",
     "catalog": "catalog",
     "context": "context",

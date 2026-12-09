@@ -31,6 +31,7 @@ try {
     Copy-Item "desktop/assets/app/app-icon.png" (Join-Path $staging "codex-mixin.png")
     Copy-Item "desktop/windows/update-user-path.ps1" $staging
     Copy-Item README.md, LICENSE, NOTICE $staging
+    Copy-Item -LiteralPath (Join-Path $root "skills") -Destination $staging -Recurse
 
     $archive = Join-Path $OutDirectory "codex-mixin-$version-$platform.zip"
     if (Test-Path $archive) { Remove-Item -Force $archive }

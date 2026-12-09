@@ -40,6 +40,7 @@ where
         let mut decoder = SseDecoder::default();
         tokio::pin!(upstream);
         let mut pending = Vec::new();
+        let mut finished = false;
         while let Some(chunk) = upstream.next().await {
             let bytes = match chunk {
                 Ok(bytes) => bytes,
@@ -61,6 +62,7 @@ where
                     pending.push(encode_raw_event("response.warning", &json!({"type":"response.warning","warning":"invalid upstream SSE JSON"}).to_string()));
                     continue;
                 };
+                finished |= data["type"] == "message_delta" && data.pointer("/delta/stop_reason").is_some_and(Value::is_string);
                 match handle_anthropic_event(
                     &mut state,
                     &data,
@@ -95,6 +97,12 @@ where
             if let Some(combined) = coalesce_events(&mut pending) {
                 yield Ok(combined);
             }
+        }
+        if !decoder.remaining().is_empty() || !finished {
+            if let Some(failed) = state.emit_failed("Anthropic stream ended before a stop reason or message_stop") {
+                yield Ok(failed);
+            }
+            return;
         }
         pending.extend(state.finalize_anthropic(image_routes.as_ref()));
         if let Some(combined) = coalesce_events(&mut pending) {
@@ -304,6 +312,15 @@ fn handle_anthropic_event(
                     Ok(Vec::new())
                 }
                 Some("thinking_delta") => {
+                    #[derive(serde::Serialize)]
+                    struct ReasoningSummaryDeltaEvent<'a> {
+                        #[serde(rename = "type")]
+                        kind: &'static str,
+                        item_id: &'a str,
+                        output_index: usize,
+                        summary_index: usize,
+                        delta: &'a str,
+                    }
                     let delta = data
                         .pointer("/delta/thinking")
                         .and_then(Value::as_str)
@@ -316,7 +333,20 @@ fn handle_anthropic_event(
                         block.thinking.push_str(delta);
                         (block.item_id.clone(), block.output_index)
                     };
-                    Ok(vec![encode_event("response.reasoning_summary_text.delta", &json!({"type":"response.reasoning_summary_text.delta","item_id": item_id, "output_index": output_index, "summary_index": 0, "delta": delta})).unwrap()])
+                    let mut out = Vec::with_capacity(1);
+                    if let Ok(encoded) = encode_event(
+                        "response.reasoning_summary_text.delta",
+                        &ReasoningSummaryDeltaEvent {
+                            kind: "response.reasoning_summary_text.delta",
+                            item_id: &item_id,
+                            output_index,
+                            summary_index: 0,
+                            delta,
+                        },
+                    ) {
+                        out.push(encoded);
+                    }
+                    Ok(out)
                 }
                 Some("signature_delta") => {
                     let delta = data

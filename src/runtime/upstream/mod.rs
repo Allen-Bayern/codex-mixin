@@ -20,7 +20,6 @@ use uuid::Uuid;
 
 use crate::config::GatewayConfig;
 use crate::error::GatewayError;
-use crate::pi_plugins::{SHARED_BRIDGE, is_managed_provider};
 use crate::provider::auth::ducx::DucxRuntime;
 use crate::provider::{ProviderProtocol, ProviderRuntime};
 
@@ -69,7 +68,7 @@ pub(crate) struct UpstreamAccess {
     proxy_selection: crate::platform::proxy::ProxySelection,
     claude_code: Arc<claude_code::ClaudeCodeSessions>,
     agy_workers: Arc<tokio::sync::Semaphore>,
-    pi_bridge_client: Arc<tokio::sync::OnceCell<Client>>,
+    plugins: Arc<crate::plugin_pipeline::PluginPipeline>,
 }
 
 impl UpstreamAccess {
@@ -77,13 +76,15 @@ impl UpstreamAccess {
         config: Arc<GatewayConfig>,
         client: Client,
         proxy_selection: crate::platform::proxy::ProxySelection,
+        plugins: Arc<crate::plugin_pipeline::PluginPipeline>,
     ) -> anyhow::Result<Self> {
         let official_client = proxy_selection
             .clone()
             .apply(Client::builder())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.request_timeout)
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
             .build()?;
         let legacy_ech = crate::config::EchSettings {
             enabled: config.official_ech_proxy,
@@ -116,7 +117,7 @@ impl UpstreamAccess {
             proxy_selection,
             claude_code: Arc::default(),
             agy_workers: Arc::new(tokio::sync::Semaphore::new(agy::MAX_WORKERS)),
-            pi_bridge_client: Arc::default(),
+            plugins,
         })
     }
 
@@ -150,9 +151,17 @@ impl UpstreamAccess {
         native_headers: Option<&reqwest::header::HeaderMap>,
         body: Value,
     ) -> Result<(reqwest::Response, Value), GatewayError> {
-        if is_managed_provider(provider.definition()) {
-            let request = self.pi_bridge_request(protocol, hash_key).await?;
-            return self.send_pi_bridge_json(request, body).await;
+        if let Some(plugin_id) = provider.definition().native_plugin_id.as_deref() {
+            return self
+                .send_native_plugin_json(
+                    plugin_id,
+                    provider,
+                    protocol,
+                    upstream_model_id,
+                    hash_key,
+                    body,
+                )
+                .await;
         }
         let mut url = provider.api_url_for_model(upstream_model_id).into_owned();
         if protocol == ProviderProtocol::GoogleGemini
@@ -262,41 +271,68 @@ impl UpstreamAccess {
         }))
     }
 
-    async fn pi_bridge_request(
+    async fn send_native_plugin_json(
         &self,
+        plugin_id: &str,
+        provider: &ProviderRuntime,
         protocol: ProviderProtocol,
+        upstream_model_id: &str,
         hash_key: Option<&str>,
-    ) -> Result<reqwest::RequestBuilder, GatewayError> {
-        if protocol != ProviderProtocol::OpenAiChat {
-            return Err(GatewayError::Upstream(
-                "the managed Pi provider uses Chat Completions".to_owned(),
-            ));
+        mut body: Value,
+    ) -> Result<(reqwest::Response, Value), GatewayError> {
+        let mut default_url = provider.api_url_for_model(upstream_model_id).into_owned();
+        if protocol == ProviderProtocol::GoogleGemini
+            && !default_url.query_pairs().any(|(key, _)| key == "alt")
+        {
+            default_url.query_pairs_mut().append_pair("alt", "sse");
         }
-        let endpoint = SHARED_BRIDGE.endpoint().await.map_err(|error| {
-            tracing::warn!(
-                error = %crate::error::format_error_chain(error.as_ref()),
-                "could not start the isolated Pi bridge"
-            );
-            GatewayError::Upstream("the isolated Pi runtime is unavailable".to_owned())
-        })?;
-        let client = self
-            .pi_bridge_client
-            .get_or_try_init(|| async {
-                Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(self.config.request_timeout)
-                    .build()
-            })
+        let prepared = self
+            .plugins
+            .prepare_provider_request(
+                plugin_id,
+                provider.id(),
+                upstream_model_id,
+                default_url.as_str(),
+                false,
+            )
             .await?;
-        let request = client
-            .post(format!("{}/v1/chat/completions", endpoint.base_url))
-            .bearer_auth(endpoint.token)
-            .header(reqwest::header::ACCEPT, "text/event-stream");
-        Ok(match hash_key {
-            Some(key) => request.header("x-mixin-pi-session", key),
-            None => request,
-        })
+        let policy = &provider.definition().request_policy;
+        let (mut target_url, headers) =
+            resolve_native_plugin_request(&default_url, &prepared, policy, &mut body)?;
+        if protocol == ProviderProtocol::GoogleGemini
+            && !target_url.query_pairs().any(|(key, _)| key == "alt")
+        {
+            target_url.query_pairs_mut().append_pair("alt", "sse");
+        }
+        let request = self
+            .provider_json_request(provider, protocol, hash_key, target_url, Some(&headers))
+            .await?;
+        let (response, mut body) = self.send_json_retaining(request, body, None).await?;
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok((response, body));
+        }
+        let refreshed = self
+            .plugins
+            .prepare_provider_request(
+                plugin_id,
+                provider.id(),
+                upstream_model_id,
+                default_url.as_str(),
+                true,
+            )
+            .await?;
+        drop(response);
+        let (mut target_url, headers) =
+            resolve_native_plugin_request(&default_url, &refreshed, policy, &mut body)?;
+        if protocol == ProviderProtocol::GoogleGemini
+            && !target_url.query_pairs().any(|(key, _)| key == "alt")
+        {
+            target_url.query_pairs_mut().append_pair("alt", "sse");
+        }
+        let request = self
+            .provider_json_request(provider, protocol, hash_key, target_url, Some(&headers))
+            .await?;
+        self.send_json_retaining(request, body, None).await
     }
 
     pub(crate) async fn agy_native_project(
@@ -395,6 +431,8 @@ impl UpstreamAccess {
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(std::time::Duration::from_secs(10))
                     .timeout(self.config.request_timeout)
+                    .pool_max_idle_per_host(4)
+                    .pool_idle_timeout(std::time::Duration::from_secs(30))
                     .build()
             })
             .await
@@ -548,6 +586,18 @@ impl UpstreamAccess {
             provider.definition().anthropic_beta.clone()
         };
         let beta = merge_anthropic_beta(provider_beta.as_deref(), client_beta);
+        if let Some(plugin_id) = provider.definition().native_plugin_id.as_deref() {
+            return self
+                .send_native_plugin_anthropic(
+                    plugin_id,
+                    provider,
+                    request,
+                    hash_key,
+                    beta.as_deref(),
+                    native_body,
+                )
+                .await;
+        }
         let mut refreshed_native_auth = false;
         loop {
             // The managed auth bridge acts as a header generator. Merge its
@@ -617,12 +667,75 @@ impl UpstreamAccess {
         }
     }
 
+    async fn send_native_plugin_anthropic(
+        &self,
+        plugin_id: &str,
+        provider: &ProviderRuntime,
+        request: crate::anthropic::MessageRequest,
+        hash_key: Option<&str>,
+        beta: Option<&str>,
+        native_body: &mut Option<Value>,
+    ) -> Result<(AnthropicByteStream, crate::anthropic::MessageRequest), GatewayError> {
+        let default_url = provider.api_url_for_model(&request.model).into_owned();
+        let base_body = match native_body.take() {
+            Some(body) => body,
+            None => serde_json::to_value(&request)?,
+        };
+        let mut refreshed = false;
+        let mut retained_body = base_body;
+        loop {
+            let prepared = self
+                .plugins
+                .prepare_provider_request(
+                    plugin_id,
+                    provider.id(),
+                    &request.model,
+                    default_url.as_str(),
+                    refreshed,
+                )
+                .await?;
+            let mut outbound = retained_body.clone();
+            let (target_url, headers) = resolve_native_plugin_request(
+                &default_url,
+                &prepared,
+                &provider.definition().request_policy,
+                &mut outbound,
+            )?;
+            let base_req = self
+                .request(reqwest::Method::POST, target_url, provider.id())
+                .await?
+                .headers(headers);
+            let upstream_req = provider
+                .apply_session_affinity(provider.apply_anthropic_beta(base_req, beta), hash_key)
+                .header(header::ACCEPT, "text/event-stream");
+            let (response, returned_body) = self
+                .send_json_retaining(upstream_req, outbound, None)
+                .await?;
+            retained_body = returned_body;
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+                drop(response);
+                refreshed = true;
+                continue;
+            }
+            *native_body = Some(retained_body);
+            if !status.is_success() {
+                return Err(body::response_error(
+                    response,
+                    format!("provider {} messages endpoint", provider.id()),
+                )
+                .await?);
+            }
+            return Ok((response.bytes_stream().boxed(), request));
+        }
+    }
+
     /// Send an Anthropic request, retrying a client-style `web_search` tool
     /// call once as a hosted Anthropic server tool.
     pub(crate) async fn anthropic_stream_with_web_search_retry(
         &self,
         provider: &ProviderRuntime,
-        request: crate::anthropic::MessageRequest,
+        mut request: crate::anthropic::MessageRequest,
         hash_key: Option<&str>,
         client_beta: Option<&str>,
         native_body: &mut Option<Value>,
@@ -634,6 +747,22 @@ impl UpstreamAccess {
                     .and_then(Value::as_str)
                     .is_some_and(|tool_type| tool_type.starts_with("web_search_"))
         });
+        let client_supplied_user_id = native_body
+            .as_ref()
+            .and_then(|body| body.pointer("/metadata/user_id"))
+            .or_else(|| {
+                request
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("user_id"))
+            })
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        let gateway_managed_user_id =
+            provider.uses_session_affinity() && hash_key.is_some() && !client_supplied_user_id;
+        if gateway_managed_user_id && let Some(key) = hash_key {
+            set_anthropic_metadata_user_id(&mut request.metadata, native_body.as_mut(), key);
+        }
         let (upstream, mut request) = self
             .send_anthropic_request(provider, request, hash_key, client_beta, native_body)
             .await?;
@@ -649,16 +778,15 @@ impl UpstreamAccess {
                 );
                 request.tool_choice = Some(json!({"type":"tool","name":"web_search"}));
                 let retry_hash_key = hash_key.map(|_| Uuid::new_v4().to_string());
-                if let Some(retry_hash_key) = retry_hash_key.as_ref()
-                    && let Some(metadata) = request.metadata.as_mut().and_then(Value::as_object_mut)
-                {
-                    metadata.insert("user_id".to_owned(), json!(retry_hash_key));
+                if gateway_managed_user_id && let Some(retry_hash_key) = retry_hash_key.as_deref() {
+                    set_anthropic_metadata_user_id(
+                        &mut request.metadata,
+                        native_body.as_mut(),
+                        retry_hash_key,
+                    );
                 }
                 if let Some(body) = native_body.as_mut() {
                     body["tool_choice"] = json!({"type":"tool","name":"web_search"});
-                    if let Some(metadata) = &request.metadata {
-                        body["metadata"] = metadata.clone();
-                    }
                 }
                 let (retry, request) = self
                     .send_anthropic_request(
@@ -681,6 +809,109 @@ impl UpstreamAccess {
             }
         }
     }
+}
+
+/// Write `metadata.user_id` into both the structured Anthropic request and the
+/// pre-serialized outbound body (if present) while preserving any other keys in
+/// `metadata`.
+///
+/// Upstreams that convert Anthropic Messages to OpenAI accept only an optional
+/// string `metadata.user_id`, and sticky-cache gateways such as Baidu OneAPI
+/// require it alongside the affinity header to hit prompt cache.
+fn set_anthropic_metadata_user_id(
+    request_metadata: &mut Option<Value>,
+    native_body: Option<&mut Value>,
+    user_id: &str,
+) {
+    match request_metadata.as_mut().and_then(Value::as_object_mut) {
+        Some(meta) => {
+            meta.insert("user_id".to_owned(), json!(user_id));
+        }
+        None => {
+            *request_metadata = Some(json!({"user_id": user_id}));
+        }
+    }
+    if let Some(body) = native_body {
+        match body.get_mut("metadata").and_then(Value::as_object_mut) {
+            Some(meta) => {
+                meta.insert("user_id".to_owned(), json!(user_id));
+            }
+            None => {
+                body["metadata"] = json!({"user_id": user_id});
+            }
+        }
+    }
+}
+
+fn resolve_native_plugin_request(
+    default_url: &reqwest::Url,
+    prepared: &crate::plugin::PreparedUpstreamRequest,
+    policy: &crate::provider::ProviderRequestPolicy,
+    body: &mut Value,
+) -> Result<(reqwest::Url, reqwest::header::HeaderMap), GatewayError> {
+    let target_url = match prepared.url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| {
+                GatewayError::Upstream("native plugin returned an invalid upstream URL".to_owned())
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(GatewayError::Upstream(
+                    "native plugin upstream URL must use http or https".to_owned(),
+                ));
+            }
+            parsed
+        }
+        _ => default_url.clone(),
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in &prepared.headers {
+        let header_name =
+            reqwest::header::HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| {
+                GatewayError::Upstream("native plugin returned an invalid header name".to_owned())
+            })?;
+        let lower = header_name.as_str();
+        if lower.starts_with("proxy-")
+            || matches!(
+                lower,
+                "host"
+                    | "connection"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "te"
+                    | "trailer"
+                    | "keep-alive"
+                    | "x-codex-mixin-client-key"
+            )
+        {
+            return Err(GatewayError::Upstream(
+                "native plugin returned a forbidden upstream header".to_owned(),
+            ));
+        }
+        if policy
+            .session_affinity_header
+            .as_deref()
+            .is_some_and(|affinity| affinity.eq_ignore_ascii_case(lower))
+            || policy
+                .request_id_headers
+                .iter()
+                .any(|id_header| id_header.eq_ignore_ascii_case(lower))
+        {
+            continue;
+        }
+        let header_value = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+            GatewayError::Upstream("native plugin returned an invalid header value".to_owned())
+        })?;
+        headers.insert(header_name, header_value);
+    }
+    if let Some(patch) = prepared.body_patch.as_ref().and_then(Value::as_object)
+        && let Some(target) = body.as_object_mut()
+    {
+        for (key, value) in patch {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    Ok((target_url, headers))
 }
 
 /// Merge provider-configured Anthropic betas with the ones the client sent.

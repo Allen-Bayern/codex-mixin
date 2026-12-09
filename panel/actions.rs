@@ -121,29 +121,48 @@ pub(super) enum PanelAction {
     AgentUpgrade {
         id: String,
     },
-    PluginInstall {
-        spec: String,
-    },
-    PluginRemove {
-        spec: String,
-    },
-    PluginUpdate {
-        spec: Option<String>,
-    },
-    PluginSync,
-    PluginAuthLogout {
-        provider: String,
-    },
-    PluginRunCommand {
-        name: String,
-        args: Option<String>,
-    },
     EchEnable,
     EchDisable,
     EchTest,
     Update,
     DoctorFix,
     RefreshCodexCatalog,
+    NativePluginInstall {
+        source: String,
+    },
+    NativePluginRemove {
+        id: String,
+    },
+    NativePluginEnable {
+        id: String,
+    },
+    NativePluginDisable {
+        id: String,
+    },
+    NativePluginSync {
+        id: String,
+    },
+    NativePluginConfigSet {
+        id: String,
+        #[serde(default)]
+        values: BTreeMap<String, Value>,
+        #[serde(default)]
+        secrets: BTreeMap<String, Option<String>>,
+    },
+    NativePluginAction {
+        id: String,
+        action_id: String,
+        #[serde(default)]
+        params: Option<Value>,
+    },
+    NativePluginProbe {
+        id: String,
+        provider: String,
+        model: String,
+    },
+    NativePluginMarketUrl {
+        url: String,
+    },
 }
 
 /// Codex-only choice between keeping the official account and custom-only.
@@ -371,23 +390,6 @@ fn provider_id_command(operation: &str, id: &str) -> Result<CliInvocation, Strin
     Ok(invocation)
 }
 
-fn plugin_package_command(operation: &str, spec: Option<&str>) -> Result<CliInvocation, String> {
-    let mut invocation = CliInvocation::fixed(&["plugin", operation, "--json"]);
-    if let Some(spec) = spec {
-        let package = spec.strip_prefix("npm:").unwrap_or(spec);
-        validate_positional("npm package", package)?;
-        if package.len() > 256
-            || !package
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"@/.-_+^~".contains(&byte))
-        {
-            return Err("invalid npm package specifier".to_owned());
-        }
-        invocation.push_value("spec", spec)?;
-    }
-    Ok(invocation)
-}
-
 fn plugin_identifier(
     invocation: &mut CliInvocation,
     flag: &str,
@@ -413,12 +415,15 @@ impl PanelAction {
             Self::ProviderTest { .. }
                 | Self::EchTest
                 | Self::KeyCreate { .. }
-                | Self::PluginInstall { .. }
-                | Self::PluginRemove { .. }
-                | Self::PluginUpdate { .. }
-                | Self::PluginSync
-                | Self::PluginAuthLogout { .. }
-                | Self::PluginRunCommand { .. }
+                | Self::NativePluginInstall { .. }
+                | Self::NativePluginRemove { .. }
+                | Self::NativePluginEnable { .. }
+                | Self::NativePluginDisable { .. }
+                | Self::NativePluginSync { .. }
+                | Self::NativePluginConfigSet { .. }
+                | Self::NativePluginAction { .. }
+                | Self::NativePluginProbe { .. }
+                | Self::NativePluginMarketUrl { .. }
         )
     }
 
@@ -615,33 +620,115 @@ impl PanelAction {
             }
             Self::AgentDisconnect { id } => agent_command("disconnect", id),
             Self::AgentUpgrade { id } => agent_command("upgrade", id),
-            Self::PluginInstall { spec } => plugin_package_command("install", Some(spec)),
-            Self::PluginRemove { spec } => plugin_package_command("remove", Some(spec)),
-            Self::PluginUpdate { spec } => plugin_package_command("update", spec.as_deref()),
-            Self::PluginSync => Ok(CliInvocation::fixed(&["plugin", "sync", "--json"])),
-            Self::PluginAuthLogout { provider } => {
-                let mut invocation = CliInvocation::fixed(&["plugin", "auth", "logout", "--json"]);
-                plugin_identifier(&mut invocation, "provider", provider, b"-_.")?;
-                Ok(invocation)
-            }
-            Self::PluginRunCommand { name, args } => {
-                let mut invocation = CliInvocation::fixed(&["plugin", "run-command", "--json"]);
-                // Pi appends a colon and number when two plugins register the same command name.
-                plugin_identifier(&mut invocation, "name", name, b"-_.:")?;
-                if let Some(args) = args {
-                    if args.len() > 4096 {
-                        return Err("plugin command arguments are too long".to_owned());
-                    }
-                    invocation.push_value("args", args)?;
-                }
-                Ok(invocation)
-            }
             Self::EchEnable => Ok(CliInvocation::fixed(&["ech", "enable"])),
             Self::EchDisable => Ok(CliInvocation::fixed(&["ech", "disable"])),
             Self::EchTest => Ok(CliInvocation::fixed(&["ech", "test", "--json"])),
             Self::Update => Ok(CliInvocation::fixed(&["update"])),
             Self::DoctorFix => Ok(CliInvocation::fixed(&["doctor", "--fix", "--quick"])),
             Self::RefreshCodexCatalog => Ok(CliInvocation::fixed(&["refresh-codex-catalog"])),
+            Self::NativePluginInstall { source } => native_plugin_install_command(source),
+            Self::NativePluginRemove { id } => native_plugin_id_command("remove", id),
+            Self::NativePluginEnable { id } => native_plugin_id_command("enable", id),
+            Self::NativePluginDisable { id } => native_plugin_id_command("disable", id),
+            Self::NativePluginSync { id } => native_plugin_id_command("sync", id),
+            Self::NativePluginConfigSet {
+                id,
+                values,
+                secrets,
+            } => native_plugin_config_set_command(id, values, secrets),
+            Self::NativePluginAction {
+                id,
+                action_id,
+                params,
+            } => native_plugin_action_command(id, action_id, params.as_ref()),
+            Self::NativePluginProbe {
+                id,
+                provider,
+                model,
+            } => native_plugin_probe_command(id, provider, model),
+            Self::NativePluginMarketUrl { url } => {
+                validate_value("market url", url)?;
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err("market URL must use http or https".to_owned());
+                }
+                let mut invocation = CliInvocation::fixed(&["plugin", "market-url", "--json"]);
+                invocation.push(url.trim());
+                Ok(invocation)
+            }
         }
     }
+}
+
+fn native_plugin_id_command(operation: &str, id: &str) -> Result<CliInvocation, String> {
+    let mut invocation = CliInvocation::fixed(&["plugin", operation, "--json"]);
+    plugin_identifier(&mut invocation, "id", id, b"-_")?;
+    Ok(invocation)
+}
+
+fn native_plugin_install_command(source: &str) -> Result<CliInvocation, String> {
+    let trimmed = source.trim();
+    validate_value("plugin source", trimmed)?;
+    let is_id = !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        });
+    let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    if !is_id && !is_http {
+        return Err(
+            "web panel only installs plugins by market ID or http(s) bundle URL".to_owned(),
+        );
+    }
+    let mut invocation = CliInvocation::fixed(&["plugin", "install", "--json"]);
+    invocation.push_value("source", trimmed)?;
+    Ok(invocation)
+}
+
+fn native_plugin_config_set_command(
+    id: &str,
+    values: &BTreeMap<String, Value>,
+    secrets: &BTreeMap<String, Option<String>>,
+) -> Result<CliInvocation, String> {
+    let mut invocation = CliInvocation::fixed(&["plugin", "config", "set", "--json"]);
+    plugin_identifier(&mut invocation, "id", id, b"-_")?;
+    if !values.is_empty() {
+        let json_str = serde_json::to_string(values)
+            .map_err(|_| "failed to serialize plugin settings".to_owned())?;
+        invocation.push_value("values-json", &json_str)?;
+    }
+    if !secrets.is_empty() {
+        let json_str = serde_json::to_string(secrets)
+            .map_err(|_| "failed to serialize plugin secrets".to_owned())?;
+        invocation.push_secret("secrets-json", &json_str)?;
+    }
+    Ok(invocation)
+}
+
+fn native_plugin_action_command(
+    id: &str,
+    action_id: &str,
+    params: Option<&Value>,
+) -> Result<CliInvocation, String> {
+    let mut invocation = CliInvocation::fixed(&["plugin", "action", "--json"]);
+    plugin_identifier(&mut invocation, "id", id, b"-_")?;
+    plugin_identifier(&mut invocation, "action", action_id, b"-_.")?;
+    if let Some(params) = params {
+        let json_str = serde_json::to_string(params)
+            .map_err(|_| "failed to serialize plugin action params".to_owned())?;
+        invocation.push_value("params-json", &json_str)?;
+    }
+    Ok(invocation)
+}
+
+fn native_plugin_probe_command(
+    id: &str,
+    provider: &str,
+    model: &str,
+) -> Result<CliInvocation, String> {
+    let mut invocation = CliInvocation::fixed(&["plugin", "probe", "--json"]);
+    plugin_identifier(&mut invocation, "id", id, b"-_")?;
+    plugin_identifier(&mut invocation, "provider", provider, b"-_.")?;
+    validate_positional("model", model)?;
+    invocation.push_value("model", model)?;
+    Ok(invocation)
 }

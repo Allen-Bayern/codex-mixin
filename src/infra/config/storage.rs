@@ -5,7 +5,7 @@ use super::{
     validate_fusion_profiles,
 };
 use crate::config::ensure_config_version;
-use crate::provider::ProviderRegistry;
+use crate::provider::{CONFIG_VERSION, ProviderRegistry};
 use anyhow::{Context, anyhow};
 use base64::Engine;
 use fs2::FileExt;
@@ -62,14 +62,15 @@ pub fn ensure_gateway_api_key() -> anyhow::Result<Option<String>> {
     Ok(generated)
 }
 
-pub fn ensure_gateway_client_key(
+pub fn ensure_gateway_client_key_at_path(
+    path: &std::path::Path,
     client: crate::gateway_access::GatewayClient,
 ) -> anyhow::Result<String> {
     let mut client_key = None;
-    mutate_stored_config(|config| {
-        let stored_key = config.gateway_client_keys.get_mut(client);
+    mutate_stored_config_at_path(path, |config| {
+        let stored_key = config.gateway_client_keys.get_mut(client.clone());
         if stored_key.is_none() {
-            *stored_key = Some(crate::gateway_access::generate_client_key(client)?);
+            *stored_key = Some(crate::gateway_access::generate_client_key(client.clone())?);
         }
         client_key.clone_from(stored_key);
         Ok(())
@@ -77,21 +78,41 @@ pub fn ensure_gateway_client_key(
     client_key.ok_or_else(|| anyhow!("gateway client key was not persisted"))
 }
 
+pub fn ensure_gateway_client_key(
+    client: crate::gateway_access::GatewayClient,
+) -> anyhow::Result<String> {
+    ensure_gateway_client_key_at_path(&stored_config_path(), client)
+}
+
+pub fn gateway_client_key_exists_at_path(
+    path: &std::path::Path,
+    client: crate::gateway_access::GatewayClient,
+) -> anyhow::Result<bool> {
+    Ok(load_stored_config_from_path(path)?
+        .and_then(|config| config.gateway_client_keys.get(client).map(str::to_owned))
+        .is_some())
+}
+
 pub fn gateway_client_key_exists(
     client: crate::gateway_access::GatewayClient,
 ) -> anyhow::Result<bool> {
-    Ok(load_stored_config()?
-        .and_then(|config| config.gateway_client_keys.get(client).map(str::to_owned))
-        .is_some())
+    gateway_client_key_exists_at_path(&stored_config_path(), client)
+}
+
+pub fn revoke_gateway_client_key_at_path(
+    path: &std::path::Path,
+    client: crate::gateway_access::GatewayClient,
+) -> anyhow::Result<()> {
+    mutate_stored_config_at_path(path, |config| {
+        config.gateway_client_keys.revoke(client.clone());
+        Ok(())
+    })
 }
 
 pub fn revoke_gateway_client_key(
     client: crate::gateway_access::GatewayClient,
 ) -> anyhow::Result<()> {
-    mutate_stored_config(|config| {
-        *config.gateway_client_keys.get_mut(client) = None;
-        Ok(())
-    })
+    revoke_gateway_client_key_at_path(&stored_config_path(), client)
 }
 pub fn stored_config_path() -> PathBuf {
     if let Some(path) = env::var("CODEX_GATEWAY_CONFIG")
@@ -314,8 +335,8 @@ fn restore_login(path: &std::path::Path, previous: Option<&[u8]>) -> anyhow::Res
         },
     }
 }
-/// Snapshot the version 2 configuration before it is replaced by the current
-/// version, in the same writer lock as the replacement.
+/// Snapshot an older configuration before the first write replaces it with the
+/// current version, in the same writer lock as the replacement.
 ///
 /// The snapshot is the original file itself when it was already encrypted (the
 /// same key decrypts both), or the plaintext wrapped by `encrypt_config`, so a
@@ -331,16 +352,20 @@ fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<
         .ok()
         .and_then(|document| document.get("config_version").cloned())
         .and_then(|version| version.as_u64());
-    let Some(2) = version else {
+    let Some(stored_version) = version.and_then(|version| u32::try_from(version).ok()) else {
         return Ok(());
     };
+    if stored_version >= CONFIG_VERSION {
+        return Ok(());
+    }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("invalid config filename: {}", path.display()))?;
-    let snapshot_path = path.with_file_name(format!("{file_name}.v3-migration.backup"));
+    let snapshot_path =
+        path.with_file_name(format!("{file_name}.v{CONFIG_VERSION}-migration.backup"));
     if snapshot_path.exists() {
-        verify_migration_snapshot(&snapshot_path, path, &plaintext)?;
+        verify_migration_snapshot(&snapshot_path, path, &plaintext, stored_version)?;
         return Ok(());
     }
     let content = if encrypted {
@@ -366,7 +391,7 @@ fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<
     match temporary.persist_noclobber(&snapshot_path) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_migration_snapshot(&snapshot_path, path, &plaintext)
+            verify_migration_snapshot(&snapshot_path, path, &plaintext, stored_version)
         }
         Err(error) => Err(error.error)
             .with_context(|| format!("create migration snapshot {}", snapshot_path.display())),
@@ -378,6 +403,7 @@ fn verify_migration_snapshot(
     snapshot_path: &std::path::Path,
     config_path: &std::path::Path,
     expected_plaintext: &[u8],
+    stored_version: u32,
 ) -> anyhow::Result<()> {
     let raw = fs::read(snapshot_path)
         .with_context(|| format!("read migration snapshot {}", snapshot_path.display()))?;
@@ -403,9 +429,9 @@ fn verify_migration_snapshot(
         .ok()
         .and_then(|document| document.get("config_version").cloned())
         .and_then(|version| version.as_u64());
-    if version != Some(2) {
+    if version != Some(u64::from(stored_version)) {
         anyhow::bail!(
-            "migration snapshot {} is not a version 2 configuration; restore or remove it before upgrading",
+            "migration snapshot {} is not a version {stored_version} configuration; restore or remove it before upgrading",
             snapshot_path.display()
         );
     }

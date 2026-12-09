@@ -37,10 +37,11 @@ pub(crate) use storage::{
 };
 pub use storage::{
     ensure_compaction_secret, ensure_gateway_api_key, ensure_gateway_client_key,
-    export_stored_config, gateway_client_key_exists, import_stored_config, load_stored_config,
+    ensure_gateway_client_key_at_path, export_stored_config, gateway_client_key_exists,
+    gateway_client_key_exists_at_path, import_stored_config, load_stored_config,
     load_stored_config_from_path, load_stored_config_read_only, mutate_stored_config,
-    mutate_stored_config_at_path, revoke_gateway_client_key, save_stored_config,
-    save_stored_config_to_path, stored_config_path,
+    mutate_stored_config_at_path, revoke_gateway_client_key, revoke_gateway_client_key_at_path,
+    save_stored_config, save_stored_config_to_path, stored_config_path,
 };
 
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
@@ -150,7 +151,7 @@ impl GatewayConfig {
         &self,
         client: crate::gateway_access::GatewayClient,
     ) -> anyhow::Result<String> {
-        let name = client.display_name();
+        let name = client.display_name().to_owned();
         let key = self
             .gateway_client_keys
             .get(client)
@@ -403,7 +404,7 @@ pub struct StoredGatewayConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_order: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pi_npm_registry: Option<String>,
+    pub plugin_market_url: Option<String>,
     #[serde(default, skip_serializing_if = "ContextSettings::is_default")]
     pub context: ContextSettings,
     /// Which instance holds the legacy default ChatGPT account, and whether
@@ -447,7 +448,7 @@ impl Default for StoredGatewayConfig {
             failover_routes: Vec::new(),
             disabled_routes: Vec::new(),
             route_order: Vec::new(),
-            pi_npm_registry: None,
+            plugin_market_url: None,
             context: ContextSettings::default(),
             default_openai_account: None,
             providers: Vec::new(),
@@ -534,10 +535,17 @@ fn gateway_client_keys_are_empty(keys: &crate::gateway_access::GatewayClientKeys
         && keys.frameworks.values().all(Option::is_none)
 }
 
+/// Reject a configuration that is not already at the current version.
+///
+/// This guards values entering the writer and the runtime view, not files on
+/// disk: `migration::parse_stored_config` accepts older readable versions and
+/// normalizes them to `CONFIG_VERSION` in memory, so anything still carrying an
+/// older number here was built in-process at the wrong version rather than read
+/// from an older file.
 pub fn ensure_config_version(version: u32) -> anyhow::Result<()> {
     if version != CONFIG_VERSION {
         anyhow::bail!(
-            "unsupported config version {version}; expected {CONFIG_VERSION}. Recreate the provider configuration"
+            "cannot use configuration version {version} at version {CONFIG_VERSION}; reload the configuration so it upgrades"
         );
     }
     Ok(())

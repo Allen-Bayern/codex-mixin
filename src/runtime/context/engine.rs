@@ -28,18 +28,30 @@ pub(crate) const LEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Polling interval while the lease is held by another turn.
 pub(crate) const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Upper bound on in-memory persona anchors. Without it a long-running gateway
+/// keeps one instruction string per session forever; evicting only costs a
+/// re-anchor (and a possible fork) on the next request for that session.
+const MAX_SESSION_ANCHORS: usize = 256;
+
 pub struct ContextEngine {
     store: Mutex<Store>,
     lease_directory: PathBuf,
     settings: crate::config::ContextSettings,
-    /// Instructions text that owns a raw session key, keyed by that key.
+    /// Instructions text that owns a raw session key, keyed by that key along
+    /// with a monotonic last-use counter for LRU eviction at `MAX_SESSION_ANCHORS`.
     ///
     /// One client session id can carry several personas (a title request, an
     /// auto-review call). The first persona anchors the raw key; any other one
     /// forks onto its own key so it cannot take the main turn's lease or
     /// overwrite its view. Anchors live in memory: a restart re-anchors on the
     /// next arrival, and the continuation check migrates them back.
-    anchors: Mutex<HashMap<String, String>>,
+    anchors: Mutex<AnchorTable>,
+}
+
+#[derive(Default)]
+struct AnchorTable {
+    next_seq: u64,
+    entries: HashMap<String, (String, u64)>,
 }
 
 /// The OS releases the session lock on drop, cancellation, or process exit.
@@ -66,7 +78,7 @@ impl ContextEngine {
             store: Mutex::new(store),
             lease_directory,
             settings,
-            anchors: Mutex::new(HashMap::new()),
+            anchors: Mutex::new(AnchorTable::default()),
         })
     }
 
@@ -182,9 +194,11 @@ impl ContextEngine {
         let persona = persona_fingerprint(instructions);
         let (history_len, divergence, drops_summary) = self.history_shape(base, items)?;
         let mut anchors = self.lock_anchors()?;
-        match anchors.get(base) {
+        let continues = history_len > 0 && divergence == history_len;
+        let replays = !continues && history_len > 0 && items.len() > history_len && !drops_summary;
+        match anchors.entries.get(base).map(|(anchor, _)| anchor.as_str()) {
             None => {
-                if history_len > 0 && (divergence == 0 || drops_summary) {
+                if history_len > 0 && !continues && !replays {
                     let forked = forked_session(base, &persona);
                     tracing::info!(
                         session = %session_display_name(base),
@@ -193,16 +207,16 @@ impl ContextEngine {
                     );
                     return Ok(forked);
                 }
-                anchors.insert(base.to_owned(), persona);
+                Self::remember_anchor(&mut anchors, base, persona);
                 Ok(base.to_owned())
             }
-            Some(anchor) if *anchor == persona => Ok(base.to_owned()),
+            Some(anchor) if anchor == persona => {
+                Self::touch_anchor(&mut anchors, base);
+                Ok(base.to_owned())
+            }
             Some(_) => {
-                let continues = history_len > 0 && divergence == history_len;
-                let replays =
-                    !continues && history_len > 0 && items.len() > history_len && !drops_summary;
                 if continues || replays {
-                    anchors.insert(base.to_owned(), persona);
+                    Self::remember_anchor(&mut anchors, base, persona);
                     return Ok(base.to_owned());
                 }
                 let forked = forked_session(base, &persona);
@@ -216,6 +230,31 @@ impl ContextEngine {
         }
     }
 
+    fn touch_anchor(anchors: &mut AnchorTable, base: &str) {
+        anchors.next_seq = anchors.next_seq.wrapping_add(1);
+        let seq = anchors.next_seq;
+        if let Some((_, last_used)) = anchors.entries.get_mut(base) {
+            *last_used = seq;
+        }
+    }
+
+    /// Records a persona anchor, evicting the least-recently-used one at the cap.
+    fn remember_anchor(anchors: &mut AnchorTable, base: &str, persona: String) {
+        anchors.next_seq = anchors.next_seq.wrapping_add(1);
+        let seq = anchors.next_seq;
+        if anchors.entries.len() >= MAX_SESSION_ANCHORS
+            && !anchors.entries.contains_key(base)
+            && let Some(evicted) = anchors
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(key, _)| key.clone())
+        {
+            anchors.entries.remove(&evicted);
+        }
+        anchors.entries.insert(base.to_owned(), (persona, seq));
+    }
+
     /// Longest common prefix between the archived history and the incoming
     /// items, the archived length, and whether divergence discards a summary.
     fn history_shape(&self, key: &str, items: &[Value]) -> Result<(usize, usize, bool)> {
@@ -225,7 +264,7 @@ impl ContextEngine {
         Ok((history_len, divergence, drops_summary))
     }
 
-    fn lock_anchors(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, String>>> {
+    fn lock_anchors(&self) -> Result<std::sync::MutexGuard<'_, AnchorTable>> {
         self.anchors
             .lock()
             .map_err(|_| anyhow!("context anchor lock is poisoned"))
@@ -933,55 +972,34 @@ impl ContextEngine {
                 }
             }
         }
+        let session_revs: Vec<(&str, i64)> = usage
+            .iter()
+            .map(|row| (row.session.as_str(), row.revision))
+            .collect();
+        let preview_keys: Vec<&str> = usage
+            .iter()
+            .filter(|row| !displays.contains_key(&row.session))
+            .map(|row| row.session.as_str())
+            .collect();
+        let (mut view_stats, mut previews) = {
+            let store = self.lock()?;
+            let view_stats =
+                store.session_view_stats(&session_revs, estimate_text_tokens(GUIDANCE))?;
+            let previews = store.session_previews_batch(&preview_keys)?;
+            (view_stats, previews)
+        };
         let mut sessions = Vec::with_capacity(usage.len());
         for row in usage {
-            // The console needs view size and tiers, not protection or candidate
-            // ranges. Full status reparses the archive for those tool-only fields.
-            let (view_tokens, tiers, expired_messages) = {
-                let store = self.lock()?;
-                let segments = store.segments(&row.session, row.revision)?;
-                let refs = segments
-                    .iter()
-                    .map(|segment| DirectRef {
-                        kind: segment.kind,
-                        reference: segment.reference.clone(),
-                        position: segment.position,
-                        end_position: segment.end_position,
-                    })
-                    .collect::<Vec<_>>();
-                let expired = store.expired_direct_refs(&row.session, &refs)?;
-                let mut view_tokens = estimate_text_tokens(GUIDANCE);
-                // Archive byte totals require reading historical message bodies;
-                // they are not part of this statistics response.
-                let mut tiers = super::types::TierCounts::default();
-                for segment in &segments {
-                    // Statistics only need the total; release each rendered
-                    // item before decoding the next archived message.
-                    if !expired.contains(&segment.reference) {
-                        for item in
-                            render_view(&store, &row.session, std::slice::from_ref(segment))?
-                        {
-                            view_tokens = view_tokens.saturating_add(estimate_item_tokens(&item));
-                        }
-                    }
-                    match segment.kind {
-                        SegmentKind::Message => tiers.messages += 1,
-                        SegmentKind::Block => {
-                            if let Some(block) = store.block(&row.session, &segment.reference)? {
-                                match block.tier {
-                                    Tier::One => tiers.t1_blocks += 1,
-                                    Tier::Two => tiers.t2_blocks += 1,
-                                    Tier::Three => tiers.t3_blocks += 1,
-                                }
-                            }
-                        }
-                    }
-                }
-                (view_tokens, tiers, expired.len() as u64)
-            };
+            let stats = view_stats
+                .remove(&row.session)
+                .unwrap_or(super::store::SessionViewStats {
+                    view_tokens: estimate_text_tokens(GUIDANCE),
+                    tiers: super::types::TierCounts::default(),
+                    expired_messages: 0,
+                });
             let title = match displays.remove(&row.session) {
                 Some(title) => Some(title),
-                None => self.lock()?.session_preview(&row.session)?.map(|preview| {
+                None => previews.remove(&row.session).flatten().map(|preview| {
                     let client = row
                         .session
                         .split(SESSION_SEPARATOR)
@@ -1006,9 +1024,9 @@ impl ContextEngine {
                 messages: row.messages,
                 compressions: row.compressions,
                 saved_tokens: row.saved_tokens,
-                view_tokens,
-                expired_messages,
-                tiers,
+                view_tokens: stats.view_tokens,
+                expired_messages: stats.expired_messages,
+                tiers: stats.tiers,
                 cache: row.cache,
             });
         }
@@ -1083,25 +1101,13 @@ fn render_view(store: &Store, session: &str, segments: &[SegmentRow]) -> Result<
                 let block = store
                     .block(session, &segment.reference)?
                     .with_context(|| format!("context block {} is missing", segment.reference))?;
-                let refs = block
-                    .direct_refs
-                    .iter()
-                    .map(|entry| entry.reference.clone())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let text = format!(
-                    "<context_summary id=\"{}\" tier=\"{}\" refs=\"{}\">\n{}\n{}\n</context_summary>",
-                    block.id,
-                    block.tier.as_u8(),
-                    refs,
-                    block.topic,
-                    block.summary
-                );
-                items.push(json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": text}],
-                }));
+                items.push(super::store::render_block_item(
+                    &block.id,
+                    block.tier,
+                    &block.topic,
+                    &block.summary,
+                    &block.direct_refs,
+                ));
             }
         }
     }

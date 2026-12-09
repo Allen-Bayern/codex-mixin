@@ -14,12 +14,18 @@ mod dotenv;
 mod engine;
 mod hanako;
 mod native_http;
+pub mod plugin_agent;
 mod registry;
 mod schemas;
 mod startup;
 mod zed;
 
 const PROVIDER: &str = "codex-mixin";
+const FREEHAND_HOME_ENV: &str = "FREEHAND_HOME";
+const AGY_CUSTOM_MODELS: &str = "/customModelsConfig/customModels";
+const AGY_MODEL_PREFIX: &str = "codex-mixin/";
+const AGY_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const FREEHAND_API_KEY_ENV: &str = "CODEX_MIXIN_FREEHAND_API_KEY";
 const DETAIL: &str = "Disconnect restores the saved managed fields and preserves unrelated settings. Restart the agent after changing its configuration. Edited managed fields require manual reconciliation before disconnect.";
 
 pub struct FrameworkModel {
@@ -182,6 +188,10 @@ pub fn install(
             json!({"CURSOR_LOCAL_AGENT_BASE_URL":format!("{base}/v1"),"CURSOR_LOCAL_AGENT_API_KEY":key}),
         ),
         "muse" => Some(json!({"META_API_KEY":key})),
+        "freehand" => Some(json!({
+            FREEHAND_API_KEY_ENV: key,
+            FREEHAND_HOME_ENV: schemas::freehand_home()?,
+        })),
         "commandcode" => Some(if cfg!(feature = "client-auth") {
             json!({"CMD_LOCAL_ONLY":"1","CODEX_MIXIN_COMMANDCODE_API_KEY":key})
         } else {
@@ -245,6 +255,7 @@ pub fn launch_environment(
                         "CURSOR_LOCAL_AGENT_BASE_URL",
                         "CURSOR_LOCAL_AGENT_API_KEY",
                         "META_API_KEY",
+                        FREEHAND_HOME_ENV,
                         "CMD_LOCAL_ONLY"
                     ]
                     .contains(&name.as_str()),
@@ -260,22 +271,69 @@ pub fn launch_environment(
             Ok((name.clone(), value.to_owned()))
         })
         .collect::<anyhow::Result<std::collections::BTreeMap<_, _>>>()?;
-    Ok((
-        environment,
-        record
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    ))
+    let mut model = record
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(settings_path) = registry::spec(id)?.managed_model_settings {
+        let settings = engine::read_config(&home_path("", settings_path)?, engine::Format::Json)?;
+        if let Some(alias) = settings["model"].as_str()
+            && let Some(upstream) = alias.strip_prefix(AGY_MODEL_PREFIX)
+            && let Some(entry) = settings
+                .pointer(AGY_CUSTOM_MODELS)
+                .and_then(|models| models.get(alias))
+            && entry["apiProvider"] == "gemini"
+            && entry["modelName"] == upstream
+        {
+            model = Some(alias.to_owned());
+        }
+    }
+    Ok((environment, model))
 }
 
-/// Read or change a vendor-native model without configuring a gateway or key.
+/// Read or change a model in an agent's own configuration.
 pub fn native_model(
     id: &str,
     manifest: &Path,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> anyhow::Result<Value> {
+    let spec = registry::spec(id)?;
+    if let Some(settings_path) = spec.managed_model_settings {
+        let (_, current) = launch_environment(id, manifest)?;
+        let path = home_path("", settings_path)?;
+        let mut settings = engine::read_config(&path, engine::Format::Json)?;
+        let alias = match model {
+            Some(model) if model.starts_with(AGY_MODEL_PREFIX) => model.to_owned(),
+            Some(model) => format!("{AGY_MODEL_PREFIX}{model}"),
+            None => current.context("managed AGY model is missing")?,
+        };
+        let upstream = alias
+            .strip_prefix(AGY_MODEL_PREFIX)
+            .filter(|model| !model.trim().is_empty() && !model.chars().any(char::is_control))
+            .context("invalid AGY model ID")?;
+        let entry = settings
+            .pointer_mut(AGY_CUSTOM_MODELS)
+            .and_then(|models| models.get_mut(&alias))
+            .filter(|entry| entry["apiProvider"] == "gemini" && entry["modelName"] == upstream)
+            .with_context(|| format!("model {alias} is not in the connected AGY model list"))?;
+        if let Some(effort) = effort {
+            anyhow::ensure!(
+                AGY_EFFORTS.contains(&effort),
+                "unsupported AGY reasoning effort; use low, medium, high, xhigh or max"
+            );
+            entry["thinkingLevel"] = json!(effort);
+        }
+        let selected_effort = entry.get("thinkingLevel").cloned();
+        if model.is_some() || effort.is_some() {
+            settings["model"] = json!(alias);
+            crate::platform::write_owner_only(&path, &serde_json::to_vec_pretty(&settings)?)?;
+        }
+        return Ok(json!({
+            "id":id,"capability":"gateway","model":alias,"effort":selected_effort,"managed":true
+        }));
+    }
+    anyhow::ensure!(spec.is_native_models(), "{id} does not support agent model");
     let path = match id {
         "cursor" => home_path("", ".cursor/cli-config.json")?,
         "copilot" => home_path("", ".copilot/settings.json")?,

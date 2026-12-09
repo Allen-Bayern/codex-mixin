@@ -4,7 +4,7 @@ pub use auth::official::{
     fetch_openai_account_resource, fetch_resource as fetch_official_resource,
 };
 pub(crate) mod agy;
-pub(crate) mod auth;
+pub mod auth;
 pub(crate) mod claude_code;
 pub(crate) mod kiro;
 pub use agy::{AgyQuotaWindow, fetch_agy_quota};
@@ -51,7 +51,8 @@ pub use discovery::{
 pub(crate) use endpoint::SystemPromptPolicy;
 pub use endpoint::{EndpointSpec, WirePolicy};
 pub use models_dev::{MODELS_DEV_API_URL, default_metadata_cache_path, metadata_catalog_path};
-pub use quota::{QuotaUsageSummary, quota_usage, quota_usage_pointers};
+pub(crate) use quota::fetch_provider_quota_usage_with_parser;
+pub use quota::{QuotaUsageSummary, fetch_provider_quota_usage, quota_usage, quota_usage_pointers};
 pub use registry::{
     ProviderRegistry, ProviderRuntime, ResolvedProviderModel, auxiliary_auto_review_slug,
     catalog_model_slug,
@@ -69,13 +70,11 @@ pub use types::{
     ModelRefreshPolicy, ModelSelectionMode, ProviderAuthConfig, ProviderAuthHeader,
     ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol, ProviderQuotaParser,
     ProviderReadiness, ProviderReadinessStatus, ProviderRequestPolicy, QuotaWarmupPolicy,
-    is_managed_pi_provider,
+    is_native_plugin_provider,
 };
 
 pub(crate) use auth::aws_sigv4::sign_request as sign_aws_request;
-pub(crate) use types::{
-    AUTO_REVIEW_MODEL_ID, PI_BRIDGE_PLACEHOLDER_URL, PI_BRIDGE_PROVIDER_ID, is_official_model_slug,
-};
+pub(crate) use types::{AUTO_REVIEW_MODEL_ID, is_official_model_slug};
 
 pub(crate) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 

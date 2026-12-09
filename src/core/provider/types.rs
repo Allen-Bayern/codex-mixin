@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::oauth_binding::{OAuthBindingState, OAuthCredentialSource, ProviderOAuthBinding};
 
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 pub const MANUAL_MODEL_CONTEXT_WINDOW: u64 = 128_000;
 pub(crate) const AUTO_REVIEW_MODEL_ID: &str = "codex-auto-review";
 
@@ -17,14 +17,11 @@ pub(crate) fn is_official_model_slug(model: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gpt-"))
         || model.eq_ignore_ascii_case(AUTO_REVIEW_MODEL_ID)
 }
-pub(crate) const PI_BRIDGE_PROVIDER_ID: &str = "pi-bridge";
-pub(crate) const PI_BRIDGE_PLACEHOLDER_URL: &str = "http://127.0.0.1:0";
-
-pub fn is_managed_pi_provider(provider: &ProviderDefinition) -> bool {
-    provider.base_url == PI_BRIDGE_PLACEHOLDER_URL
-        && (provider.id == PI_BRIDGE_PROVIDER_ID
-            || provider.pi_provider_id.is_some()
-            || provider.pi_plugin_package.is_some())
+pub fn is_native_plugin_provider(provider: &ProviderDefinition) -> bool {
+    provider
+        .native_plugin_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
 }
 
 pub fn is_auto_review_model_id(model_id: &str) -> bool {
@@ -119,6 +116,8 @@ pub enum ProviderQuotaParser {
 pub struct ProviderRequestPolicy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_affinity_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_id_headers: Vec<String>,
     #[serde(default)]
     pub mcp_bridge_for_fable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -283,12 +282,9 @@ pub struct ProviderDefinition {
     pub cache_warmup: Option<CacheWarmupPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_warmup: Option<QuotaWarmupPolicy>,
-    /// Installed Pi package source (e.g. `npm:pi-workbuddy-hub`) that owns this provider.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pi_plugin_package: Option<String>,
-    /// Provider identifier registered inside the isolated Pi runtime (e.g. `workbuddy`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pi_provider_id: Option<String>,
+    /// Installed Mixin native plugin ID (e.g. `workbuddy-proxy`) that owns this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_plugin_id: Option<String>,
 }
 
 /// Whether the gateway refreshes a provider's model list in the background,
@@ -459,7 +455,7 @@ impl ProviderDefinition {
     /// capabilities. Capability and web-search probes are paid completions,
     /// so such providers are never probed.
     pub fn declares_model_capabilities(&self) -> bool {
-        is_managed_pi_provider(self)
+        is_native_plugin_provider(self)
             || self.model_source == ProviderModelSource::BaiduOneApi
             || crate::provider::spec_for(self.preset_id.as_deref()).declares_model_capabilities
     }
@@ -558,13 +554,7 @@ impl ProviderDefinition {
         if let ProviderModelSource::OpenAiCompatible { path } = &self.model_source {
             validate_path(&self.id, "models", path)?;
         }
-        if let Some(header) = &self.request_policy.session_affinity_header {
-            ensure!(
-                is_valid_header_name(header),
-                "provider {} has invalid session affinity header {header}",
-                self.id
-            );
-        }
+        validate_request_policy_headers(&self.id, &self.request_policy)?;
         for (header, variable) in &self.request_policy.custom_headers_from_env {
             let parsed_header = HeaderName::from_bytes(header.as_bytes());
             ensure!(
@@ -753,7 +743,7 @@ impl ProviderDefinition {
     }
 
     pub fn has_configured_credentials(&self) -> bool {
-        if is_managed_pi_provider(self) || self.auth.is_configured() {
+        if is_native_plugin_provider(self) || self.auth.is_configured() {
             return true;
         }
         match self.preset_id.as_deref() {
@@ -943,8 +933,49 @@ fn validate_base_url(provider: &ProviderDefinition) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_request_policy_headers(
+    provider_id: &str,
+    policy: &ProviderRequestPolicy,
+) -> anyhow::Result<()> {
+    if let Some(header) = &policy.session_affinity_header {
+        validate_policy_header(provider_id, "session affinity", header)?;
+    }
+    ensure!(
+        policy.request_id_headers.len() <= 8,
+        "provider {provider_id} configures too many request_id_headers"
+    );
+    let mut seen_policy_headers = HashSet::new();
+    if let Some(affinity) = &policy.session_affinity_header {
+        seen_policy_headers.insert(affinity.to_ascii_lowercase());
+    }
+    for header in &policy.request_id_headers {
+        validate_policy_header(provider_id, "request id", header)?;
+        ensure!(
+            seen_policy_headers.insert(header.to_ascii_lowercase()),
+            "provider {provider_id} has duplicate or conflicting request id header {header}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_policy_header(provider_id: &str, label: &str, header: &str) -> anyhow::Result<()> {
+    ensure!(
+        is_valid_header_name(header),
+        "provider {provider_id} has invalid {label} header {header}"
+    );
+    let parsed = HeaderName::from_bytes(header.as_bytes()).map_err(|_| {
+        anyhow::anyhow!("provider {provider_id} has invalid {label} header {header}")
+    })?;
+    ensure!(
+        !is_forbidden_custom_header(&parsed),
+        "provider {provider_id} cannot configure {label} header {header}"
+    );
+    Ok(())
+}
+
 fn is_valid_header_name(header: &str) -> bool {
     !header.is_empty()
+        && header.len() <= 64
         && header.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(
@@ -972,16 +1003,20 @@ fn is_forbidden_custom_header(name: &HeaderName) -> bool {
         || matches!(
             name.as_str(),
             "authorization"
+                | "proxy-authorization"
+                | "host"
+                | "cookie"
                 | "comate_custom_header"
                 | "connection"
                 | "content-length"
-                | "host"
                 | "keep-alive"
                 | "te"
                 | "trailer"
                 | "transfer-encoding"
                 | "upgrade"
                 | "x-api-key"
+                | "x-goog-api-key"
+                | "x-codex-mixin-client-key"
         )
 }
 

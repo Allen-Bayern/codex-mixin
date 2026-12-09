@@ -6,177 +6,6 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-#[derive(Deserialize)]
-pub struct PluginStatus {
-    pub node_available: bool,
-    pub node_version: Option<String>,
-    pub runtime_initialized: bool,
-    pub pi_version: Option<String>,
-    pub installed_packages: Vec<String>,
-    pub discovered_providers: Vec<String>,
-    #[serde(default)]
-    pub provider_details: Vec<PluginProvider>,
-    pub discovered_models: Vec<String>,
-    #[serde(default)]
-    pub commands: Vec<PluginCommand>,
-    pub npm_registry: String,
-    #[serde(default)]
-    pub npm_registry_choices: Vec<String>,
-    pub latest_pi_version: Option<String>,
-    pub pi_update_error: Option<String>,
-    #[serde(default)]
-    pub pi_update_available: bool,
-    #[serde(default)]
-    pub extension_errors: usize,
-    #[serde(alias = "runtime_error")]
-    pub bridge_error: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct PluginProvider {
-    pub id: String,
-    #[serde(default)]
-    pub mixin_provider_id: String,
-    #[serde(default)]
-    pub display_name: String,
-    pub package: Option<String>,
-    #[serde(default)]
-    pub model_count: usize,
-    #[serde(default)]
-    pub auth_status: PluginAuthStatus,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginAuthStatus {
-    Configured,
-    NotConfigured,
-    PluginManaged,
-    #[default]
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Deserialize)]
-pub struct PluginInfo {
-    pub version: Option<String>,
-    pub description: Option<String>,
-    pub homepage: Option<String>,
-    pub readme: Option<gpui_kit::SharedString>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct PluginCommandArgument {
-    pub value: String,
-    #[serde(default)]
-    pub label: String,
-    pub description: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct MarketPackage {
-    pub name: String,
-    pub version: Option<String>,
-    pub description: String,
-    pub installed: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct PluginCommand {
-    pub name: String,
-    pub description: String,
-    pub package: Option<String>,
-    #[serde(default)]
-    pub arguments: Vec<PluginCommandArgument>,
-}
-
-pub struct PluginData {
-    pub status: PluginStatus,
-    pub commands: Vec<PluginCommand>,
-    pub commands_error: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct PluginCommandNotification {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub message: gpui_kit::SharedString,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum PluginEvent {
-    AuthUrl {
-        url: String,
-        instructions: Option<String>,
-    },
-    DeviceCode {
-        user_code: String,
-        verification_uri: String,
-    },
-    #[serde(alias = "info")]
-    Progress {
-        message: String,
-    },
-    Notify {
-        level: String,
-        message: String,
-    },
-    Prompt {
-        id: String,
-        prompt: PluginPrompt,
-    },
-    PromptCancelled {
-        id: String,
-    },
-    Result {
-        #[serde(flatten)]
-        output: PluginEventResult,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub enum PluginEventResult {
-    Login {
-        provider: String,
-        synced_models: usize,
-    },
-    Command {
-        name: String,
-        notifications: Vec<PluginCommandNotification>,
-    },
-}
-
-#[derive(Deserialize)]
-pub struct PluginPrompt {
-    #[serde(rename = "type")]
-    pub kind: PluginPromptKind,
-    pub message: String,
-    pub placeholder: Option<String>,
-    pub prefill: Option<String>,
-    #[serde(default)]
-    pub options: Vec<PluginPromptOption>,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginPromptKind {
-    Text,
-    Secret,
-    Select,
-    ManualCode,
-    Confirm,
-    Editor,
-}
-
-#[derive(Deserialize)]
-pub struct PluginPromptOption {
-    pub id: String,
-    pub label: String,
-    pub description: Option<String>,
-}
-
 #[derive(Clone, Debug, Deserialize)]
 pub struct Autostart {
     pub enabled: bool,
@@ -313,8 +142,7 @@ pub struct Provider {
     pub codex_thread_title_model: Option<String>,
     #[serde(default)]
     pub plugin_managed: bool,
-    pub pi_plugin_package: Option<String>,
-    pub pi_provider_id: Option<String>,
+    pub native_plugin_id: Option<String>,
     /// Preset the instance really uses; the published `official` row projects
     /// the default ChatGPT account, whose preset is always `openai`.
     pub preset: Option<String>,
@@ -622,6 +450,224 @@ pub struct BenchmarkResult {
     pub status: String,
     pub ttft_ms: Option<f64>,
     pub tps: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativePluginStatus {
+    pub market_url: String,
+    pub node_available: bool,
+    #[serde(default)]
+    pub plugins: Vec<NativePluginSummary>,
+    #[serde(default)]
+    pub health: Vec<NativeHealthRecord>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativePluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub description_zh: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    pub runtime: String,
+    pub mixin_provider_id: Option<String>,
+    pub manifest: NativePluginManifest,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativePluginManifest {
+    pub author: Option<String>,
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub settings_schema: Vec<NativeSettingField>,
+    #[serde(default)]
+    pub ui: NativeUiSpec,
+    #[serde(default)]
+    pub capabilities: NativeCapabilities,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeCapabilities {
+    pub probe: Option<NativeProbeCap>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeProbeCap {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeSettingField {
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub options: Vec<NativeSettingOption>,
+    pub key: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub kind: String,
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct NativeSettingOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiSpec {
+    #[serde(default)]
+    pub slots: Vec<String>,
+    #[serde(default)]
+    pub actions: Vec<NativeUiAction>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiAction {
+    pub description: Option<String>,
+    #[serde(default)]
+    pub dangerous: bool,
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default)]
+    pub requires_target_model: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeMarketEntry {
+    pub author: Option<String>,
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    pub installed_version: Option<String>,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub description_zh: Option<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    pub runtime: String,
+    #[serde(default)]
+    pub installed: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeHealthRecord {
+    pub updated_at_ms: u64,
+    pub plugin_id: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub status: String,
+    pub summary: String,
+    pub fingerprint_score: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativePluginConfigView {
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub configured_secrets: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct NativeActionResult {
+    pub ok: bool,
+    pub message: String,
+    pub view: Option<NativeUiView>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiView {
+    #[serde(default)]
+    pub badges: Vec<NativeUiBadge>,
+    #[serde(default)]
+    pub blocks: Vec<NativeUiBlock>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiBadge {
+    pub label: String,
+    #[serde(default)]
+    pub tone: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiStatCard {
+    pub label: String,
+    pub value: String,
+    pub sublabel: Option<String>,
+    #[serde(default)]
+    pub tone: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiProgressItem {
+    pub label: String,
+    pub value_text: String,
+    #[serde(default)]
+    pub ratio: f32,
+    #[serde(default)]
+    pub tone: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiKeyValue {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NativeUiBlock {
+    Notice {
+        title: String,
+        message: String,
+        #[serde(default)]
+        tone: String,
+    },
+    SummaryCards {
+        #[serde(default)]
+        cards: Vec<NativeUiStatCard>,
+    },
+    ProgressList {
+        title: String,
+        #[serde(default)]
+        items: Vec<NativeUiProgressItem>,
+    },
+    Table {
+        title: String,
+        #[serde(default)]
+        columns: Vec<String>,
+        #[serde(default)]
+        rows: Vec<Vec<String>>,
+    },
+    KeyValues {
+        title: String,
+        #[serde(default)]
+        items: Vec<NativeUiKeyValue>,
+    },
+    Badges {
+        title: String,
+        #[serde(default)]
+        items: Vec<NativeUiBadge>,
+    },
+    Text {
+        title: Option<String>,
+        body: String,
+    },
 }
 
 #[cfg(test)]

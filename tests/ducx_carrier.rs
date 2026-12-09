@@ -17,6 +17,7 @@ use codex_mixin::provider::{
 use serde_json::json;
 
 mod common;
+use common::Gateway;
 
 const CARRIER_LINE: &str = r#"CODEX_MIXIN_DUCX_AUTH_V1={"version":1,"model_token":"fixture-token","custom_header":"fixture-header"}"#;
 
@@ -66,7 +67,7 @@ impl Drop for Leftovers {
     }
 }
 
-async fn start_gateway(root: &Path, provider: ProviderDefinition) -> tokio::process::Child {
+async fn start_gateway(root: &Path, provider: ProviderDefinition) -> Gateway {
     save_stored_config_to_path(
         &root.join("config.json"),
         &StoredGatewayConfig {
@@ -91,7 +92,7 @@ async fn start_gateway(root: &Path, provider: ProviderDefinition) -> tokio::proc
     })
     .await
     .expect("gateway did not publish runtime metadata");
-    child
+    Gateway(child)
 }
 
 #[tokio::test]

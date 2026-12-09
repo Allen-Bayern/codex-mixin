@@ -1,6 +1,6 @@
 # Agent integration contracts
 
-The catalog contains 52 entries in both default and `client-auth` builds: 51 coding agents plus the CrommaCode orchestration client. These include 48 coding agents and CrommaCode using custom gateway models, and three vendor-native model managers. CrommaCode is not an agent engine; Mixin appears as one of its model providers while the user chooses a local harness.
+The catalog contains 53 entries in both default and `client-auth` builds: 52 coding agents plus the CrommaCode orchestration client. These include 49 coding agents and CrommaCode using custom gateway models, and three vendor-native model managers. CrommaCode is not an agent engine; Mixin appears as one of its model providers while the user chooses a local harness.
 
 The newly completed contracts were checked against [Magpie at 9f25de5](https://github.com/yetone/magpie/tree/9f25de56c719c67e4e331a360c0c0ee74f4f79e8/internal/agent), pinned on 2026-10-29. Magpie is an integration reference; vendor documentation linked below remains the authority where available.
 
@@ -47,6 +47,7 @@ Older pending Cindy connections used an import ID longer than Cindy accepts. Con
 | `fx` | `~/.fx/settings.json`, configured OpenAI Chat provider and model metadata | At most 256 selected models. Native auth is `{type:none}` or `{type:bearer,env:CODEX_MIXIN_FX_API_KEY}`. Authenticated sessions require managed launch. [Official schema](https://github.com/vercel-labs/fx/blob/main/src/core/config/configured_provider.zig). |
 | `empryo` | `~/.empryo/config.json` provider array and `defaultModel` | Authenticated configuration references `CODEX_MIXIN_EMPRYO_API_KEY` through `envVar`; managed launch supplies it. Explicit `/v1/models` discovery avoids upstream base stripping. [Official custom provider implementation](https://github.com/proxysoul/Empryo/blob/main/src/core/llm/providers/custom.ts). |
 | `ante` | `${ANTE_HOME:-~/.ante}/catalog.json` and `settings.json` | `wire_style: OpenAiCompatible`; authenticated configuration uses `auth.bearer.env_key: CODEX_MIXIN_ANTE_API_KEY` and managed launch. [Official catalog reference](https://docs.antigma.ai/reference/catalog-reference). |
+| `freehand` | `~/.freehand/config.json` or `config.json` under an absolute `FREEHAND_HOME`. Writes `gateway.api_base` with the Mixin `/v1` base, `gateway.api_key_env`, the selected `model` and a known `context_window`. Sets `active_connection` to the temporary `connections.codex-mixin` profile. | `codex-mixin agent run freehand` uses the connected `FREEHAND_HOME` and supplies `CODEX_MIXIN_FREEHAND_API_KEY` to the child process. The native configuration contains only the variable name. Disconnect removes the temporary profile, restores the previous model and active connection, and preserves other profiles and gateway settings. An original `gateway.anthropic_api_base` is suspended while connected and restored on disconnect. Restart FreeHand to read configuration changes. [Official configuration](https://github.com/microsoft/FreeHand/blob/1ac2ba45d915e765b5ad701dcc50dddd1ba31b7d/docs/config.md), [gateway protocol selection](https://github.com/microsoft/FreeHand/blob/1ac2ba45d915e765b5ad701dcc50dddd1ba31b7d/docs/gateway.md). |
 
 ## Completed gateway and native-app adapters
 
@@ -66,6 +67,8 @@ Older pending Cindy connections used an import ID longer than Cindy accepts. Con
 | `cindy` | `cindy://provider/import` through a private HTML handoff | Confirm import in Cindy. Status matches the owned slug and native eight-hex ID suffix, then verifies all three runtime routes in read-only SQLite. Ambiguous imports, edited routes and unreadable databases remain errors. Disconnect revokes gateway access and reports `pending_removal` until the user removes the native provider. The encrypted database is never written. |
 
 Antigravity uses gateway authentication while connected. Restart after disconnecting to resume the previous settings and Google sign-in. Organization policy and `AGY_LLM_GATEWAY_*` environment variables can take precedence over user settings. An `agy` process started without its own gateway can inherit the shared desktop settings. [Google Enterprise Gateway documentation](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway).
+
+For a connected AGY CLI, run `codex-mixin agent model agy --json` to see the managed model and its saved effort. Run `codex-mixin agent model agy --effort high` to save an effort for that model, then start a new AGY session. AGY accepts `low`, `medium`, `high`, `xhigh`, and `max`. To override the saved effort for one session, run `codex-mixin agent run agy -- --effort low`.
 
 ## Vendor-native model management
 
@@ -90,6 +93,8 @@ codex-mixin agent launch cursor-local
 ```
 
 Terminal startup is required for agy, Cursor, Muse, Command Code, and authenticated fx/Empryo/Ante. Connecting installs reversible user zsh/bash/fish/PowerShell entries that invoke the same CLI; open a new terminal, then use the ordinary command. Entries preserve arguments and the selected Mixin configuration and contain no keys. Cursor uses `cursor`, never `cursor-agent`; fully quit existing editor processes first. Desktop entry points and Windows cmd are not intercepted. `agent run` inherits terminal I/O and `agent launch` opens a terminal explicitly. Disconnect removes only unchanged owned profile blocks, preserves unrelated edits, restores the managed configuration, and revokes that client's key. Open a new terminal after disconnecting.
+
+Start FreeHand with `codex-mixin agent run freehand` or `codex-mixin agent launch freehand`. FreeHand uses Anthropic Messages for model IDs containing `claude-`, Chat Completions for IDs containing `gemini-`, and Responses for other IDs. The managed key reaches FreeHand through this launcher. Direct starts, including FreeHand's native desktop app, use the credentials already available to that process.
 
 ## State contract
 

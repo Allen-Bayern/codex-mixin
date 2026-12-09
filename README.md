@@ -5,7 +5,7 @@
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <b>让官方 Codex 和 51 款 Coding Agent 用上任何模型，并接入 CrommaCode 编排客户端</b><br>
+  <b>让官方 Codex 和 52 款 Coding Agent 用上任何模型，并接入 CrommaCode 编排客户端</b><br>
   Rust 编写的本地模型网关 · 多协议转换 · 智能路由 · 极低开销 · 零遥测
 </p>
 
@@ -43,9 +43,9 @@
   - **故障转移**：原模型输出前报错（含额度用尽）或 30 秒无输出时，按顺序切换 1–4 个备用模型；
   - **多模型融合**：1–8 个模型并行作答，裁判模型评审，最终模型修改并回复；
   - **定时路由**：按本地时间分 1–24 个时段路由到不同模型。[详见模型路由 →](docs/model-routing.md)
-- **Pi 插件扩展模型供应商**：支持直接复用 Pi 插件市场里的扩展插件（如 `pi-provider-workbuddy` 等）接入新服务商，同步后的模型与内置预设一样可加入路由、计入用量并分发给所有已接入 Agent（需 Node.js 22.19+）。
+- **Mixin 插件扩展模型供应商**：在控制台「插件」页从官方市场安装 Mixin 原生插件（如 `workbuddy-proxy`），即可接入新服务商，并附带额度卡片、模型健康观测与流式脱敏守护。声明式插件与被动的模型指纹遥测均在进程内原生运行；Node.js 插件优先复用系统 Node.js 18+，本机未安装时在首次安装或运行插件时自动按需下载经 SHA-256 校验的 Node.js LTS 单文件，安装包本身保持轻量。同步后的模型可加入路由、计入用量并分发给已接入的 Agent。
 - **上下文引擎与逐次用量**：可选的三级分层压缩始终保留最近 10,000 tokens 原文，更早历史由模型按需检索或恢复原消息；本地记录最近 100,000 次回复的 Token、缓存命中、首字延迟和输出速度，并在菜单栏／托盘展示额度。[详见上下文引擎 →](docs/context-engine.md)
-- **极低开销，本地零遥测**：关闭窗口后后台网关空闲仅占 **6.6 MiB** 内存（40 路 1M-token 并发 **24.8 MiB**）；默认仅监听 `127.0.0.1`，无任何统计、埋点或崩溃上报，凭据与归档只留在本机，Pi 插件固定 `PI_TELEMETRY=0`。
+- **极低开销，本地零遥测**：关闭窗口后后台网关空闲仅占 **6.6 MiB** 内存（40 路 1M-token 并发 **24.8 MiB**）；默认仅监听 `127.0.0.1`，无任何统计、埋点或崩溃上报，凭据与归档只留在本机，插件子进程关闭厂商遥测环境变量。
 
 <details>
 <summary>查看网关全部外发请求（均服务于具体功能，不携带使用数据）</summary>
@@ -55,7 +55,8 @@
 | 你添加的模型供应商 | 转发 Agent 请求、刷新模型列表、测试连接、探测模型能力 |
 | `models.dev` | 补全模型上下文窗口、能力与价格；失败时使用本地缓存或内置快照 |
 | GitHub | 检查与下载更新；读取官方 Codex 模型目录；探测 Web Search 能力时取参考答案 |
-| npm 源（默认 `registry.npmmirror.com`，可换）或 Homebrew | 安装、升级 Pi 插件，查询或升级 Agent 版本 |
+| npm 源或 Homebrew | 查询或升级 Coding Agent 版本 |
+| 插件市场索引（`raw.githubusercontent.com`，可换地址） | 拉取 Mixin 插件列表与下载安装包 |
 | 社区公益 DoH 服务 | 仅在手动开启 [官方 GPT 的 ECH 直连](docs/ech-gpt.md) 后 |
 | 百度 BOS | 仅在 Baidu OneAPI 配置 DUCX 登录时下载登录组件 |
 
@@ -134,7 +135,7 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
 
 ## 供应商与 Agent
 
-### 内置供应商预设与 Pi 插件
+### 内置供应商预设与 Mixin 插件
 
 | 预设 | 供应商 | 上游协议 | 鉴权方式 |
 | --- | --- | --- | --- |
@@ -150,11 +151,18 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
 | `custom` | 任意兼容端点 | OpenAI Responses（默认） | 自定义 Header 与 Key |
 
 - **多账号**：通过 `--id` 添加独立账号（如 `codex-mixin --no-tui providers add --preset openai --id work`），模型名自动附带后缀（如 `gpt-5.5-work`）。
-- **Pi 插件扩展**（需 Node.js 22.19+）：在控制台「插件 → 市场」安装 Pi 供应商插件（如 `pi-provider-workbuddy`），授权后点击「同步模型」即可与内置供应商一样参与路由和用量统计。
+- **Mixin 插件扩展**：在控制台「插件 → 发现」安装插件（如 `workbuddy-proxy`），到「已安装」里打开详情连接账号。插件供应商可参与路由和用量统计，额度卡片与健康信号显示在插件详情中。开发者可用 `codex-mixin plugin install --source ./my-plugin` 直接安装本地目录。[本地插件开发示例](docs/extension.md#在本地开发和安装原生插件)
 
-### 支持 51 款 Coding Agent 与 CrommaCode 编排客户端
+### 给 Coding Agent 使用的技能
 
-其中 **48 款 Coding Agent 与 CrommaCode 编排客户端** 经网关使用自定义模型（断开时恢复托管字段并保留无关配置）；**Cursor CLI、Copilot CLI、Devin** 通过厂商账号管理原生模型。CrommaCode 本身不是 Agent 引擎，而是选择本地 Agent 的前端与编排客户端，Codex Mixin 在其中作为模型提供商出现。各客户端前提与隔离细节见 [接入契约](docs/agent-integration-contracts.md)。
+- [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md) 指导 Agent 沿客户端、网关、模型路由、上游请求和流式响应逐层排障，也覆盖用量、桌面端、Web 面板和插件。
+- [`mixin-plugin-development`](skills/mixin-plugin-development/SKILL.md) 指导 Agent 创建、安装和验证本地插件，并附带可运行的示例。
+
+可以把整个技能目录复制到 Agent 的技能目录，也可以直接把安装包里的 `SKILL.md` 路径交给 Agent。macOS App 中的位置是 `Contents/Resources/skills/`，Windows 和 Linux 桌面包及独立 CLI 压缩包中的位置是 `skills/`。Debian 包和容器使用 `/usr/share/codex-mixin/skills/`，Homebrew 使用公式 `pkgshare` 下的 `skills/`。
+
+### 支持 52 款 Coding Agent 与 CrommaCode 编排客户端
+
+其中 **49 款 Coding Agent 与 CrommaCode 编排客户端** 经网关使用自定义模型（断开时恢复托管字段并保留无关配置）；**Cursor CLI、Copilot CLI、Devin** 通过厂商账号管理原生模型。CrommaCode 本身不是 Agent 引擎，而是选择本地 Agent 的前端与编排客户端，Codex Mixin 在其中作为模型提供商出现。各客户端前提与隔离细节见 [接入契约](docs/agent-integration-contracts.md)。
 
 <details>
 <summary>展开完整接入列表</summary>
@@ -322,6 +330,10 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
     <td width="20%" align="center">
       <img src="desktop/assets/agents/minimax-code.svg" width="36" height="36" alt="MiniMax Code logo"><br>
       <sub>MiniMax Code</sub>
+    </td>
+    <td width="20%" align="center">
+      <img src="desktop/assets/agents/freehand.svg" width="36" height="36" alt="FreeHand logo"><br>
+      <sub>FreeHand</sub>
     </td>
     <td width="20%" align="center">
       <img src="docs/assets/agents/cline-light.svg#gh-light-mode-only" width="36" height="36" alt="Cline logo"><img src="docs/assets/agents/cline-dark.svg#gh-dark-mode-only" width="36" height="36" alt="Cline logo"><br>

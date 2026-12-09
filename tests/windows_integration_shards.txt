@@ -14,6 +14,8 @@ integration-c|agy_resume.rs
 integration-c|agy_model_switch.rs
 integration-c|agent_upgrade.rs
 integration-c|config_read_permissions.rs
+integration-c|config_upgrade_compat.rs
+integration-c|freehand_agent.rs
 integration-c|context_cli.rs
 integration-c|cors.rs
 integration-c|cors_cli.rs
@@ -32,3 +34,4 @@ integration-c|websocket_proxy.rs
 integration-c|claude_code_provider.rs
 integration-c|ducx_carrier.rs
 integration-c|crommacode_agent.rs
+integration-c|native_plugins.rs

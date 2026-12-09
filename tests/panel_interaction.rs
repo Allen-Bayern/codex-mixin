@@ -2,9 +2,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-#[cfg(unix)]
 use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
-#[cfg(unix)]
 use codex_mixin::provider::ProviderPreset;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -220,6 +218,50 @@ async fn saved_provider_progress_arrives_before_discovery_and_cancel_releases_lo
     );
 }
 
+/// A normalized PNG already cached by a desktop shell is served unchanged,
+/// without DNS or an upstream request. Keep the historical v3 name literal
+/// so changing both implementations cannot silently invalidate existing icons.
+#[tokio::test]
+async fn panel_serves_an_existing_v3_provider_favicon() {
+    use base64::Engine as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = ProviderPreset::Custom.create("icon-fixture", "fixture-key");
+    provider.base_url = "https://icons.example.invalid".to_owned();
+    provider.website_url = Some("https://icons.example.invalid/about".to_owned());
+    save_stored_config_to_path(
+        &root.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // A generated, transparent 64x64 RGBA PNG, not a remote image.
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAJ0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAIB3A0BAAAGveg7oAAAAAElFTkSuQmCC")
+        .unwrap();
+    let dir = root.path().join("provider-icons");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("v3-4c2758fbe762380b-c879a63bc99c6304-ee5f4ae0.png"),
+        &png,
+    )
+    .unwrap();
+
+    let panel = Panel::start(root.path()).await;
+    let response = panel
+        .client
+        .get(format!("{}/api/provider-favicons/icon-fixture", panel.url))
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), png.as_slice());
+}
+
 #[tokio::test]
 async fn streaming_endpoint_requires_authentication() {
     let root = tempfile::tempdir().unwrap();
@@ -400,4 +442,52 @@ async fn browser_disconnect_terminates_nested_login_and_releases_lock() {
     })
     .await
     .expect("disconnect must reap the nested login and unlock actions");
+}
+
+#[tokio::test]
+async fn native_plugin_panel_routes_enforce_auth_and_trust_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let panel = Panel::start(root.path()).await;
+
+    let unauth = panel
+        .client
+        .get(format!("{}/api/native-plugins", panel.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let authed = panel
+        .client
+        .get(format!("{}/api/native-plugins", panel.url))
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), 200);
+    let body: Value = authed.json().await.unwrap();
+    assert!(body["plugins"].is_array());
+    assert!(body["market_url"].as_str().is_some());
+
+    // Local filesystem paths must be rejected from the web panel trust boundary.
+    let bad_install = panel
+        .post("/api/actions")
+        .json(&json!({
+            "action": "native_plugin_install",
+            "params": { "source": "/tmp/local-plugin" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_install.status(), 400);
+
+    // Invalid plugin id must be rejected.
+    let bad_view = panel
+        .client
+        .get(format!("{}/api/native-plugins/INVALID_ID!/view", panel.url))
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_view.status(), 400);
 }

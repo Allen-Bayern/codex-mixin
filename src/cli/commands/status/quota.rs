@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use codex_mixin::config::load_stored_config;
-use codex_mixin::provider::{ProviderQuotaParser, ProviderRegistry, quota_usage};
+use codex_mixin::provider::{ProviderQuotaParser, ProviderRegistry, fetch_provider_quota_usage};
 use futures_util::stream::{self, StreamExt};
 
 use crate::cli::commands::status::opencode_go::{
@@ -42,6 +42,28 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
             let client = client.clone();
             async move {
                 let mut provider_results = Vec::new();
+                if let Some(plugin_id) = provider.definition().native_plugin_id.as_deref() {
+                    match codex_mixin::application::native_plugins::fetch_provider_quota_rows(
+                        plugin_id,
+                        provider.definition(),
+                    )
+                    .await
+                    {
+                        Ok(rows) => provider_results.extend(rows),
+                        Err(error) => provider_results.push(serde_json::json!({
+                            "provider_id": provider.id(),
+                            "provider_display_name": provider.display_name(),
+                            "display_name": provider.display_name(),
+                            "quota_id": "quota",
+                            "label": "Quota",
+                            "currency": null,
+                            "value": null,
+                            "error": format!("{error:#}"),
+                            "stale_at": null,
+                        })),
+                    }
+                    return (index, provider_results);
+                }
                 if provider.definition().preset_id.as_deref() == Some("openai") {
                     let result = async {
                         let value = codex_mixin::application::ech::fetch_openai_account_resource(
@@ -151,34 +173,30 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
                     }));
                     return (index, provider_results);
                 };
-                let result = async {
-                    let response = provider.apply_auth(client.get(url)).send().await?;
-                    let status = response.status();
-                    let body = response.text().await?;
-                    if !status.is_success() {
-                        anyhow::bail!("quota endpoint returned {status}: {body}");
-                    }
-                    let value: serde_json::Value = serde_json::from_str(&body)?;
-                    let usage = quota_usage(provider.quota_parser(), &value)?;
-                    Ok::<_, anyhow::Error>((usage, value))
-                }
-                .await;
+                let result = fetch_provider_quota_usage(provider, &url, None).await;
                 match result {
-                    Ok((usage, raw)) => provider_results.push(serde_json::json!({
-                        "provider_id": provider.id(),
-                        "provider_display_name": provider.display_name(),
-                        "display_name": provider.display_name(),
-                        "quota_id": "quota",
-                        "label": "Quota",
-                        "currency": usage.currency.as_deref().or(provider.quota_currency()),
-                        "value": usage.used,
-                        "used": usage.used,
-                        "limit": usage.limit,
-                        "remaining": usage.remaining,
-                        "error": null,
-                        "stale_at": null,
-                        "raw": raw,
-                    })),
+                    Ok((usage, raw)) => {
+                        let currency = if usage.raw_unit {
+                            None
+                        } else {
+                            usage.currency.as_deref().or(provider.quota_currency())
+                        };
+                        provider_results.push(serde_json::json!({
+                            "provider_id": provider.id(),
+                            "provider_display_name": provider.display_name(),
+                            "display_name": provider.display_name(),
+                            "quota_id": "quota",
+                            "label": "Quota",
+                            "currency": currency,
+                            "value": usage.used,
+                            "used": usage.used,
+                            "limit": usage.limit,
+                            "remaining": usage.remaining,
+                            "error": null,
+                            "stale_at": null,
+                            "raw": raw,
+                        }));
+                    }
                     Err(error) => provider_results.push(serde_json::json!({
                         "provider_id": provider.id(),
                         "provider_display_name": provider.display_name(),

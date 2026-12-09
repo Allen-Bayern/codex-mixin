@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 mod common;
+use common::Gateway;
 
 const MODEL: &str = "claude-sonnet-5-5-claude-code";
 
@@ -101,14 +102,6 @@ process.stdin.on('data', bytes => {
   }
 });
 "#;
-
-struct Gateway(tokio::process::Child);
-
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        let _ = self.0.start_kill();
-    }
-}
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")

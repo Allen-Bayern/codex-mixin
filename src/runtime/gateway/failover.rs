@@ -7,8 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
+use tokio::time::Instant;
 
 use axum::http::HeaderMap;
 use bytes::Bytes;
@@ -21,12 +22,195 @@ use crate::config::{
 };
 use crate::error::GatewayError;
 use crate::protocol::ResponseStream;
-use crate::protocol::sse::{SseDecoder, encode_event};
+use crate::protocol::sse::{SseDecoder, encode_event, event_contains_response_metadata};
 
 /// How long a non-final model may take to produce its first output.
 const FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const STATUS_ITEM_ID: &str = "failover_status";
+
+const INITIAL_WINDOW: Duration = Duration::from_secs(30);
+const MAX_WINDOW: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+pub(super) struct RecentFallbacks(Mutex<BTreeMap<String, RouteHistory>>);
+
+/// One bounded record per configured route, independent of session or provider.
+#[derive(Default)]
+struct RouteHistory {
+    issued: u64,
+    applied: u64,
+    preferred: Option<(usize, Instant, Duration)>,
+    probe: Option<(Weak<()>, Instant)>,
+}
+
+pub(super) struct Turn {
+    serial: u64,
+    observed: u64,
+    pub(super) first: usize,
+    window: Duration,
+    // Dropping a cancelled recovery request releases its reservation without a timer task.
+    _probe: Option<Arc<()>>,
+}
+
+impl RecentFallbacks {
+    pub(super) fn begin(&self, entry: &str) -> Turn {
+        let mut routes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let route = routes.entry(entry.to_owned()).or_default();
+        route.issued = route.issued.saturating_add(1);
+        let mut turn = Turn {
+            serial: route.issued,
+            observed: route.applied,
+            first: 0,
+            window: INITIAL_WINDOW,
+            _probe: None,
+        };
+        if let Some((slot, until, span)) = route.preferred {
+            let now = Instant::now();
+            if now < until
+                || route
+                    .probe
+                    .as_ref()
+                    .is_some_and(|(owner, end)| owner.strong_count() != 0 && now < *end)
+            {
+                turn.first = slot;
+            } else {
+                // Only a real request probes. Fence off a stalled predecessor;
+                // one still-open stream cannot keep the whole route on backup forever.
+                let owner = Arc::new(());
+                route.probe = Some((Arc::downgrade(&owner), now + MAX_WINDOW));
+                route.applied = turn.serial;
+                turn.observed = turn.serial;
+                turn.window = (span * 2).min(MAX_WINDOW);
+                turn._probe = Some(owner);
+            }
+        }
+        turn
+    }
+
+    // Old completions cannot override a newer primary ACK. A failed preferred turn
+    // may only withdraw the exact routing decision it actually used.
+    fn update(&self, entry: &str, turn: &Turn, slot: Option<usize>, withdraw: bool) {
+        let mut routes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(route) = routes.get_mut(entry) else {
+            return;
+        };
+        if turn.serial < route.applied || withdraw && route.applied != turn.observed {
+            return;
+        }
+        route.applied = turn.serial;
+        route.probe = None;
+        route.preferred = slot.map(|slot| (slot, Instant::now() + turn.window, turn.window));
+    }
+
+    pub(super) fn withdraw(&self, entry: &str, turn: &Turn) {
+        self.update(entry, turn, None, true);
+    }
+
+    pub(super) fn on_completion(
+        self: &Arc<Self>,
+        stream: ResponseStream,
+        entry: String,
+        turn: Turn,
+        slot: usize,
+    ) -> ResponseStream {
+        let watch = Watch {
+            routes: Arc::clone(self),
+            entry,
+            turn,
+            slot,
+            answered: false,
+        };
+        let mut observe = Some((SseDecoder::default(), watch));
+        let mut output = false;
+        stream
+            .inspect(move |item| {
+                let Ok(bytes) = item.as_ref() else { return };
+                let Some((decoder, _)) = observe.as_mut() else {
+                    return;
+                };
+                if decoder.remaining().len().saturating_add(bytes.len()) > 1024 * 1024 {
+                    observe = None;
+                    return;
+                }
+                for event in decoder.push(bytes) {
+                    if output
+                        && event.event.as_deref().is_some_and(|kind| {
+                            !matches!(kind, "message" | "error")
+                                && !event_contains_response_metadata(kind)
+                        })
+                    {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+                        continue;
+                    };
+                    if super::cache_shape::stream_failure(&value).is_some()
+                        || value["type"] == "response.incomplete"
+                    {
+                        observe = None;
+                        return;
+                    }
+                    output |= super::cache_shape::contains_output_delta(&value);
+                    if value["type"] == "response.completed" {
+                        let completed = value
+                            .pointer("/response/status")
+                            .is_none_or(|s| s == "completed")
+                            && value.pointer("/response/error").is_none_or(Value::is_null);
+                        if let Some((_, mut watch)) = observe.take() {
+                            watch.answered = completed
+                                && (output
+                                    || value
+                                        .pointer("/response/output")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|items| !items.is_empty()));
+                        }
+                        return;
+                    }
+                }
+            })
+            .boxed()
+    }
+}
+
+struct Watch {
+    routes: Arc<RecentFallbacks>,
+    entry: String,
+    turn: Turn,
+    slot: usize,
+    answered: bool,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if self.slot == self.turn.first && self.slot != 0 {
+            // The backup cannot ACK the primary; hits never extend a window.
+            if !self.answered {
+                self.routes.withdraw(&self.entry, &self.turn);
+            }
+        } else if self.answered {
+            self.routes.update(
+                &self.entry,
+                &self.turn,
+                (self.slot != 0).then_some(self.slot),
+                false,
+            );
+        }
+    }
+}
+
+/// Request/credential errors may fall back as before but cannot steer the next request.
+pub(super) fn temporary_error(error: &GatewayError) -> bool {
+    match error {
+        GatewayError::UpstreamStatus { status, .. } => {
+            status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+        }
+        GatewayError::Http(error) => error.is_timeout() || error.is_connect() || error.is_body(),
+        // A generic stream error lost its typed cause. It still fails this request
+        // over, but could be a per-input rejection and must not steer other requests.
+        _ => false,
+    }
+}
 
 pub(super) fn route_for<'a>(
     routes: &'a [FailoverRoute],
@@ -98,7 +282,9 @@ async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, Gate
                 }
             }
         }
-        Ok(())
+        Err(GatewayError::Upstream(
+            "stream ended before output".to_owned(),
+        ))
     };
     match tokio::time::timeout(FIRST_OUTPUT_TIMEOUT, wait).await {
         Ok(Ok(())) => {}

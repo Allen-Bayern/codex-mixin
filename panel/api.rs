@@ -13,12 +13,12 @@
 //!   or neither) narrow `turns` to one chart bucket.
 //! - `GET /api/routes` -> `{routes, models}` from `route list --json` and
 //!   `route models --json`.
-//! - `GET /api/quota` -> `quota --json`; `GET /api/doctor` ->
+//! - `GET /api/quota?provider=<id>` -> `quota --json` with an optional provider filter; `GET /api/doctor` ->
 //!   `doctor --quick --json`; `GET /api/logs?lines=N` -> `{text}`.
 //! - `GET /api/agents` -> `agent list --json` plus `template_icons`;
 //!   `GET /api/agents/versions` -> `agent versions --json` (network).
-//! - `GET /api/plugins` -> Pi profile status and registered commands;
-//!   `GET /api/plugins/market?q=<query>&limit=<limit>` -> Pi package search.
+//! - `GET /api/native-plugins` -> installed plugins and local health;
+//!   `/api/native-plugins/market` -> marketplace metadata and update status.
 //! - `GET /api/context` -> `{settings, database_path, totals, sessions}` from
 //!   `context stats --json` and `context config get --json`; with `?session=key`,
 //!   returns `context export --compact --session=key` metadata on demand.
@@ -64,7 +64,12 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; st
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
-const I18N_JS: &str = include_str!("assets/i18n.js");
+const I18N_JS: &str = concat!(
+    "\"use strict\";\nconst PLUGIN_TEXT_ZH = ",
+    include_str!("assets/plugin_text_zh.json"),
+    ";\n",
+    include_str!("assets/i18n.js"),
+);
 const LOGO_PNG: &[u8] = include_bytes!("assets/logo.png");
 const MONO_FONT: &[u8] = include_bytes!("assets/fonts/GitLabMono.woff2");
 /// Immutable binary assets (logo, font, agent icons) may be cached.
@@ -123,8 +128,10 @@ pub(super) fn router(state: Shared) -> Router {
         .route("/api/logs", get(logs))
         .route("/api/agents", get(agents))
         .route("/api/agents/versions", get(agent_versions))
-        .route("/api/plugins", get(plugins))
-        .route("/api/plugins/market", get(plugin_market))
+        .route("/api/native-plugins", get(native_plugins_status))
+        .route("/api/native-plugins/market", get(native_plugins_market))
+        .route("/api/native-plugins/{id}/view", get(native_plugin_view))
+        .route("/api/native-plugins/{id}/config", get(native_plugin_config))
         .route("/api/context", get(context_stats))
         .route("/api/ech", get(ech_status))
         .route("/api/config/export", get(export_config))
@@ -293,49 +300,46 @@ struct SnapshotQuery {
     usage: UsageRange,
 }
 
+static INTERFACE_CACHE: tokio::sync::OnceCell<Value> = tokio::sync::OnceCell::const_new();
+
+async fn cached_interface() -> Result<Value, CliFailure> {
+    INTERFACE_CACHE
+        .get_or_try_init(|| run_json(&["interface", "--json"]))
+        .await
+        .cloned()
+}
+
 async fn snapshot(
     State(state): State<Shared>,
     Query(query): Query<SnapshotQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let status = run_json(&["info", "--json"]).await?;
+    let (status, providers, benchmark, usage, models, interface) = tokio::join!(
+        run_json(&["info", "--json"]),
+        run_json(&["providers", "list", "--json"]),
+        run_json(&["benchmark", "status"]),
+        run_json(query.usage.args()),
+        run_json(&["fusion", "models", "--json"]),
+        cached_interface(),
+    );
+    let status = status?;
+    let providers = providers?;
+    let interface = interface?;
     let configured = status
         .get("configured")
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let running = status.get("gateway").and_then(Value::as_str) == Some("running");
-    let providers = run_json(&["providers", "list", "--json"]);
-    let benchmark = async {
-        if running {
-            run_json(&["benchmark", "status"])
-                .await
-                .map(|document| document.get("snapshot").cloned().unwrap_or(Value::Null))
-        } else {
-            Ok(Value::Null)
-        }
+    let benchmark = if running {
+        benchmark?.get("snapshot").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
     };
-    let usage = async {
-        if running {
-            run_json(query.usage.args()).await
-        } else {
-            Ok(json!([]))
-        }
+    let usage = if running { usage? } else { json!([]) };
+    let models = if configured {
+        models?.get("models").cloned().unwrap_or_else(|| json!([]))
+    } else {
+        json!([])
     };
-    let models = async {
-        if configured {
-            run_json(&["fusion", "models", "--json"])
-                .await
-                .map(|document| document.get("models").cloned().unwrap_or(json!([])))
-        } else {
-            Ok(json!([]))
-        }
-    };
-    let (providers, benchmark, usage, models, interface) = tokio::try_join!(
-        providers,
-        benchmark,
-        usage,
-        models,
-        run_json(&["interface", "--json"])
-    )?;
     let refreshed_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
@@ -488,8 +492,26 @@ async fn keys() -> Result<Json<Value>, ApiError> {
     Ok(Json(run_json(&["config", "keys", "list", "--json"]).await?))
 }
 
-async fn quota() -> Result<Json<Value>, ApiError> {
-    Ok(Json(run_json(&["quota", "--json"]).await?))
+#[derive(Deserialize)]
+struct QuotaQuery {
+    provider: Option<String>,
+}
+
+async fn quota(Query(query): Query<QuotaQuery>) -> Result<Json<Value>, ApiError> {
+    let Some(provider) = query.provider else {
+        return Ok(Json(run_json(&["quota", "--json"]).await?));
+    };
+    if provider.is_empty()
+        || provider.len() > 256
+        || !provider
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return Err(ApiError::invalid("invalid quota provider id".to_owned()));
+    }
+    Ok(Json(
+        run_json(&["quota", "--json", &format!("--provider={provider}")]).await?,
+    ))
 }
 
 async fn doctor() -> Result<Json<Value>, ApiError> {
@@ -508,44 +530,112 @@ async fn agent_versions() -> Result<Json<Value>, ApiError> {
     Ok(Json(run_json(&["agent", "versions", "--json"]).await?))
 }
 
-async fn plugins() -> Result<Json<Value>, ApiError> {
-    let status = run_json(&["plugin", "status", "--json"]).await?;
-    let commands = status
-        .get("commands")
-        .filter(|value| value.is_array())
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    Ok(Json(json!({ "status": status, "commands": commands })))
-}
-
 #[derive(Debug, Deserialize)]
 struct PluginMarketQuery {
     q: Option<String>,
     limit: Option<usize>,
 }
 
-async fn plugin_market(Query(query): Query<PluginMarketQuery>) -> Result<Json<Value>, ApiError> {
+async fn native_plugins_status() -> Result<Json<Value>, ApiError> {
+    Ok(Json(run_json(&["plugin", "status", "--json"]).await?))
+}
+
+async fn native_plugins_market(
+    Query(query): Query<PluginMarketQuery>,
+) -> Result<Json<Value>, ApiError> {
     let q = query.q.as_deref().unwrap_or_default();
     if q.len() > 256 || q.chars().any(char::is_control) || q.trim_start().starts_with("@env:") {
         return Err(ApiError::invalid(
-            "invalid Pi package search query".to_owned(),
+            "invalid native plugin search query".to_owned(),
         ));
     }
-    let limit = query.limit.unwrap_or(30);
+    let limit = query.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
         return Err(ApiError::invalid(
-            "Pi package search limit must be 1 to 100".to_owned(),
+            "native plugin search limit must be 1 to 100".to_owned(),
         ));
     }
-    let packages = run_json(&[
+    let mut plugins = run_json(&[
         "plugin",
-        "search",
+        "market",
         &format!("--query={}", q.trim()),
         &format!("--limit={limit}"),
         "--json",
     ])
     .await?;
-    Ok(Json(json!({ "packages": packages })))
+    if let Some(entries) = plugins.as_array_mut() {
+        for entry in entries {
+            let available = entry["version"]
+                .as_str()
+                .and_then(|version| semver::Version::parse(version).ok());
+            let installed = entry["installed_version"]
+                .as_str()
+                .and_then(|version| semver::Version::parse(version).ok());
+            if available
+                .zip(installed)
+                .is_some_and(|(market, local)| market.cmp_precedence(&local).is_gt())
+            {
+                entry["update_available"] = json!(true);
+            }
+        }
+    }
+    Ok(Json(json!({ "plugins": plugins })))
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePluginViewQuery {
+    slot: Option<String>,
+}
+
+fn validate_native_plugin_id(id: &str) -> Result<(), ApiError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        return Err(ApiError::invalid("invalid native plugin id".to_owned()));
+    }
+    Ok(())
+}
+
+async fn native_plugin_view(
+    Path(id): Path<String>,
+    Query(query): Query<NativePluginViewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    let mut args = vec![
+        "plugin".to_owned(),
+        "view".to_owned(),
+        format!("--id={id}"),
+        "--json".to_owned(),
+    ];
+    if let Some(slot) = query
+        .slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if slot.len() > 32
+            || !slot
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        {
+            return Err(ApiError::invalid(
+                "invalid native plugin UI slot".to_owned(),
+            ));
+        }
+        args.push(format!("--slot={slot}"));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(Json(run_json(&refs).await?))
+}
+
+async fn native_plugin_config(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    Ok(Json(
+        run_json(&["plugin", "config", "get", &format!("--id={id}"), "--json"]).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
